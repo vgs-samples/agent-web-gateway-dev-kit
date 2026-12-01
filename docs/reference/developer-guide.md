@@ -216,7 +216,9 @@ The response is `201` with `status` `succeeded` or `failed`, the `error` text if
 - `vgs logs operations -T <vault id> -R <request id>`: the operation logs for that request;
 - `vgs logs access -T <vault id> --since=1h`: the vault's access logs. This command has no request-id option; narrow it with `--since`, `--until` or `--tail`.
 
-These need a credential with `access-logs:read`. They are the commands in VGS CLI 1.36.0 and the public CLI reference; that release has no `vgs logs reveal-decisions` command, so ask your VGS contact how to see the reveal decisions for a request.
+These need a credential with `access-logs:read`. VGS CLI 1.37.0 also has `vgs logs reveal-decisions -T <vault id> -R <request id>` for the reveal decisions of a request. A request that ran a function lists a `LarkyOperation` step; an empty list means no function ran on it.
+
+**Check the content type.** VGS runs a response function only when the response's content type matches the vault's list of processed types. The default list is `*/*xml*`, `*/*json*`, `text/*`, `application/x-www-form-urlencoded`, `application/vnd.json+api`, `application/com.litle.psp`, `application/pdf` and `multipart/form-data`. `text/javascript` matches; `application/javascript` and `application/x-javascript` do not. A response of another type goes back unchanged with no operation logs, even when the destination's host, method and path match. VGS can extend the list for a vault (the `contentTypeWhiteListExpression` preference); ask your VGS contact.
 
 **Check the session.** `GET /reveal-sessions/{id}?include=values` shows whether the capture function stored the payment key, and `reveal_count` / `refusal_count` show whether a reveal happened. A request that came back unchanged with `reveal_count` still `0` means your function ran but did not act on that body: compare its field names and nesting with the merchant's real request.
 
@@ -248,7 +250,7 @@ Common API codes: `invalid_host`, `never_host`, `too_many_hosts`, `invalid_conte
 | Functions per adapter destination | 16 |
 | Function source | 256 KiB |
 | Function inputs | 32 |
-| Dry run | 10 s, 1 MiB per body |
+| Dry run | 10 s, 1 MiB per body (live traffic has no 1 MiB limit) |
 
 ## API reference
 

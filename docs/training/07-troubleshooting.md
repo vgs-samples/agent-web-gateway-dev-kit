@@ -36,6 +36,7 @@ If the same request fails on a direct connection, the cause is the merchant or t
 | `422 Request processing error. Request id: …` | A function stopped the request | Look up the request id in the logs (below). Then dry-run the function on the same request |
 | The checkout went out with the stand-in card, and `reveal_count` is `0` | A function ran but did not recognise the request, or no binding matched it | Compare the binding's host, method and path, and the field names the function expects, with the real request |
 | The provider accepted the card fields, but the masked number it returned ends in the stand-in's last four | With an adapter that patches the provider's SDK, such as CyberSource, the browser ran the original SDK, usually from its cache | Reload the payment page with the browser's cache disabled, on the VGS route. See [If the adapter does not run](../../examples/adapters/cybersource/README.md#if-the-adapter-does-not-run) |
+| A response that a function should have changed came back unchanged with its normal status, and the request has no operation logs | VGS did not run the function, because the response's content type is not one the tenant processes. Scripts served as `application/javascript` or `application/x-javascript` are the usual case | Ask VGS to add the content type for the tenant. See [Content types](#content-types) |
 | The session's `values` are empty | The payment page did not go through VGS, so the capture function never ran | Add the provider's page host to `allowed_hosts`, and check the browser is using the PAC file |
 | `403` from the merchant | The merchant's bot protection, not VGS | Use a real browser, a residential egress proxy that keeps one IP, and the tenant setting `agentGatewayBrowserEmulation=true` |
 | `403` with `"error": "reveal_refused"` | VGS refused to reveal the card. The `reason` field says why | Usually: add the payment host to `allowed_hosts`. All reasons are in "Details" |
@@ -53,7 +54,24 @@ vgs logs access -T <tenant id> --since=1h
 
 The first returns the operation logs for that request. The second returns the tenant's access logs; it has no request-id option, so narrow it with `--since`, `--until` or `--tail`.
 
-These are the commands in VGS CLI 1.36.0 and the public CLI reference. That release has no `vgs logs reveal-decisions` command; ask your VGS contact how to see the reveal decisions for a request.
+A request that ran a function lists the function step (`LarkyOperation`) with status `OK` or `ERROR`. An empty list (`data: []`) means no function ran on that request. A response function that throws is skipped: its step shows `ERROR`, and the response still goes back unchanged with its normal status, not `422`.
+
+VGS CLI 1.37.0, which the kit installs, also has `vgs logs reveal-decisions -T <tenant id> -R <request id>` for the reveal decisions of a request.
+
+### Content types
+
+VGS runs a response function only when the response's content type matches the tenant's list of processed types. By default that list is:
+
+```
+*/*xml*  */*json*  text/*  application/x-www-form-urlencoded
+application/vnd.json+api  application/com.litle.psp  application/pdf  multipart/form-data
+```
+
+So `text/javascript` and `text/html` match, and `application/javascript` and `application/x-javascript` do not. A response whose type does not match goes back unchanged: the function does not run, the status is the upstream's, and the request has no operation logs. The binding's host, method and path can all be right and this still happens, so check the `Content-Type` of the real response before changing the binding.
+
+A third party's script is served with whatever type that party chose, so the fix is on the VGS side. VGS can extend the list for a tenant (the `contentTypeWhiteListExpression` preference). A kit service account cannot read or change it, so ask your VGS contact and give the content type and a request id.
+
+Body size is not the cause. The 1 MiB limit applies to dry runs only, not to live traffic.
 
 ## Escalate
 
