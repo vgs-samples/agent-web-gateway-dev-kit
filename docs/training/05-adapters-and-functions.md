@@ -206,7 +206,7 @@ The answer is in [the self-check](self-check.md), question 15.
 - **Function details.** `session.get` / `session.put` values are kept per adapter. `session.card("label")` picks one of several cards. `vault.reveal` returns values in order, and each reveal counts in `reveal_count`. With `fail()`, the client gets `422 Request processing error. Request id: <id>`; the message does not reach the client. A new function version links to the old one with `previous_version`. No `${` in the source.
 - **Time.** Adyen checks the encryption's `generationtime`. Use the payment page's own time: the capture function can store the page's `genTime` with `session.put`.
 - **Provider examples.** [examples/adapters](../../examples/adapters/README.md) contains separate Adyen, CyberSource, Stripe, and OPPWA functions, narrow example bindings, tests, and synthetic HARs. Merchant field mappings belong in the bindings.
-- **Limits.** 256 KiB per function, 32 inputs per function, 32 functions per adapter version, 16 functions per binding, 100 bindings and 1000 agent destinations per tenant. A dry run has a 10 second deadline and bodies up to 1 MiB.
+- **Limits.** 256 KiB per function, 32 inputs per function, 32 functions per adapter version, 16 functions per binding, 100 bindings and 1000 agent destinations per tenant. A dry run has a 10 second deadline and bodies up to 1 MiB; live traffic has no 1 MiB limit. A response function runs only on content types the tenant processes: see [Content types](07-troubleshooting.md#content-types).
 - **Dry runs through the API.** `POST /functions/{id}/invocations`. The response is `201` even when the run fails; read `status`. `session.card()` and aliases always fail in a dry run.
 
 ```json

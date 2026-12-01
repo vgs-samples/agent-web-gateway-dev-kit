@@ -38,7 +38,7 @@ Before enabling this example:
 
 - Replace `sdk_sha256` with the hash of the exact SDK response you reviewed. A changed hash or unexpected patch anchor stops the transformation.
 - Create a fresh session with a unique `cybersource_binding_key` context value, then set that same `session_binding_key` and the returned PAN/CVC session aliases on the SDK and token bindings. The current approach is for one isolated test session at a time; do not share these bindings across concurrent sessions.
-- Confirm the tenant processes the required `application/javascript` and `application/jwt` response/request content types. Local tests cannot establish this. Review any required preference changes separately.
+- Ask VGS to add `application/javascript` to the tenant's processed content types. It is not in the default list, and without it the SDK-response function does not run: the SDK comes back unchanged and the request has no operation logs. See [Content types](../../../docs/training/07-troubleshooting.md#content-types). Confirm the `application/jwt` token request with VGS at the same time. Local tests cannot establish either.
 
 The bridge response is marked `no-store, private` because it includes session-specific aliases. The original provider SDK is not redistributed. The [SDK fixture](fixtures/bridge-sdk.synthetic.har) includes a tiny authored SDK double with the relevant patch anchor. It illustrates the flow and tests our bridge, not the actual vendor SDK.
 
@@ -51,7 +51,7 @@ The token function acts only on the relay payload that the bridged SDK sends. If
 
 The usual cause is that the browser loaded `iframe.min.js` from its cache, so the request never went through VGS and the SDK-response function could not run. This happens when the checkout was first opened on another route, such as No Proxy or Egress Proxy, and then reloaded on the VGS route. In the browser's Network panel the script shows "(disk cache)" in place of a size. Tick **Disable cache** there, stay on the VGS route, and reload before entering the session aliases.
 
-Two other causes give the same signs: the page loads a Microform version other than the bound path, or the tenant does not process `application/javascript` responses.
+Two other causes give the same signs: the page loads a Microform version other than the bound path, or the tenant does not process `application/javascript` responses, which is the default until VGS adds that type.
 
 To confirm from a HAR without submitting a payment, run the skill's [CyberSource stage report](../../../skills/vgs-checkout-adapter/references/debug-adapters.md#cybersource-flex-stage-evidence). It reports whether the SDK came from cache, whether it carries the bridge, and which of the two shapes the token request has.
 
