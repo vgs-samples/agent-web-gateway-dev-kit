@@ -38,15 +38,27 @@ class BootstrapTests(unittest.TestCase):
         self.fail_apply = False
         # The released CLI has no Agent Web Gateway template.
         self.templates = {'vgs-cli': {'scopes': [{'name': 'vaults:write'}]}}
+        # Tenant ID -> its payment accounts. A tenant not listed here cannot be looked up, as with an older CLI.
+        self.accounts = {}
+        self.unreadable_sessions = set()
         owner = self
 
         class FakeCLI:
             def __init__(self, executable, directory): self.directory = directory
             def login(self): owner.calls.append(['login'])
-            def run(self, args, filename):
+            def run(self, args, filename, timeout=None):
                 owner.calls.append(args)
                 if args == ['get', 'organizations']: value = owner.organizations
                 elif args == ['get', 'tenants']: value = owner.tenants
+                elif args[:3] == ['get', 'tenant', '--tenant']:
+                    if args[3] not in owner.accounts:
+                        raise bootstrap.CLIRejected('synthetic lookup refused')
+                    value = {'apiVersion': '1.0.0', 'kind': 'Tenant',
+                             'data': {'id': 'fixture', 'accounts': owner.accounts[args[3]], 'merchants': []}}
+                elif args[:3] == ['get', 'reveal-sessions', '--tenant']:
+                    if args[3] in owner.unreadable_sessions:
+                        raise bootstrap.CLIRejected('synthetic sessions refused')
+                    value = {'apiVersion': '1.0.0', 'kind': 'RevealSessionList', 'data': []}
                 elif args[:2] == ['generate', 'service-account']:
                     if args[3] not in owner.templates:
                         raise bootstrap.CLIRejected('synthetic unknown template')
@@ -93,6 +105,49 @@ class BootstrapTests(unittest.TestCase):
         for wrong in ('tntA', 'tntB', 'tntMissing'):
             with self.assertRaises(bootstrap.SetupError):
                 bootstrap.choose_tenant(choices, 'ACExample', wrong)
+
+    def test_moves_off_a_tenant_without_a_payment_account_only_on_evidence(self):
+        account = [{'id': 'ACCFixture', 'relationships': {'vault': {'data': {'id': 'fixture'}}}}]
+        self.tenants = {'data': [tenant('tntA'), tenant('tntB'), tenant('tntC')]}
+        # tntA cannot store cards. tntB can, but its sessions cannot be read. tntC has both.
+        self.accounts = {'tntA': [], 'tntB': account, 'tntC': account}
+        self.unreadable_sessions = {'tntB'}
+        self.run_setup(organization='ACExample')
+        self.assertEqual(self.applied['data']['vaults'], ['tntC'])
+        self.assertIn('tntA has no payment account', self.output.getvalue())
+        self.assertIn('Choosing tntC', self.output.getvalue())
+        self.assertIn('Using Sandbox tenant tntC', self.output.getvalue())
+
+    def test_keeps_the_tenant_when_no_other_can_store_cards_or_it_was_chosen(self):
+        account = [{'id': 'ACCFixture'}]
+        self.tenants = {'data': [tenant('tntA'), tenant('tntB')]}
+        # No other tenant qualifies: the kit says why cards will go through the alias API.
+        self.accounts = {'tntA': [], 'tntB': []}
+        self.run_setup(organization='ACExample')
+        self.assertEqual(self.applied['data']['vaults'], ['tntA'])
+        self.assertIn('Note: Sandbox tenant tntA has no payment account', self.output.getvalue())
+        self.assertIn('alias API', self.output.getvalue())
+        # A tenant the developer asked for is never replaced, and no other tenant is looked up.
+        self.accounts = {'tntA': [], 'tntB': account}
+        self.calls.clear()
+        self.run_setup(organization='ACExample', tenant='tntA', force=True)
+        self.assertEqual(self.applied['data']['vaults'], ['tntA'])
+        self.assertEqual([c[3] for c in self.calls if c[:2] == ['get', 'tenant']], ['tntA'])
+        # Neither is the dedicated tenant.
+        self.tenants = {'data': [tenant('tntB'), tenant('tntZ', name='Agent Web Gateway Dev Kit')]}
+        self.accounts = {'tntZ': [], 'tntB': account}
+        self.run_setup(organization='ACExample', force=True)
+        self.assertEqual(self.applied['data']['vaults'], ['tntZ'])
+
+    def test_a_tenant_lookup_that_fails_or_reads_oddly_changes_nothing(self):
+        self.tenants = {'data': [tenant('tntA'), tenant('tntB')]}
+        for accounts in ({}, {'tntA': None}, {'tntA': 'unexpected'}, {'tntA': [{'id': 'ACCFixture'}]}):
+            self.accounts = accounts
+            self.calls.clear()
+            self.run_setup(organization='ACExample', force=True)
+            self.assertEqual(self.applied['data']['vaults'], ['tntA'])
+            self.assertEqual([c[3] for c in self.calls if c[:2] == ['get', 'tenant']], ['tntA'])
+        self.assertNotIn('payment account', self.output.getvalue())
 
     def test_login_create_verify_save_and_reuse(self):
         self.run_setup(organization='ACExample')
@@ -225,6 +280,17 @@ class ExternalBoundaryTests(unittest.TestCase):
                 with self.assertRaises(bootstrap.SetupError) as caught:
                     cli.run(['apply', 'service-account'], 'output.yaml')
             self.assertNotIn('fixture-secret', str(caught.exception) + output.getvalue())
+
+    def test_a_cli_call_that_does_not_answer_is_an_error_not_a_hang(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cli = bootstrap.CLI('/fixture/vgs', Path(tmp))
+            def execute(args, **kwargs):
+                raise subprocess.TimeoutExpired(args, kwargs['timeout'])
+            with patch.object(bootstrap.subprocess, 'run', side_effect=execute):
+                with self.assertRaises(bootstrap.SetupError):
+                    cli.run(['get', 'tenant', '--tenant', 'tntSandbox'], 'tenant.yaml', timeout=1)
+                # A lookup that times out leaves the choice of tenant alone.
+                self.assertIsNone(bootstrap.has_payment_account(cli, 'tntSandbox'))
 
     def test_missing_scopes_accepts_the_broad_card_scope(self):
         def token(scope):

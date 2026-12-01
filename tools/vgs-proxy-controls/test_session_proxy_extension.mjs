@@ -452,3 +452,89 @@ test('saved credentials refresh is local, environment-scoped and preserves the c
     assert.equal(stale.ok, false);
     assert.equal(f.fetched.length, count);
 });
+
+
+// The Add card form, run against a stand-in for the page and for VGS Collect. No card data or network is involved.
+function cardForm(cardStatus) {
+    const nodes = new Map();
+    const element = id => {
+        if (!nodes.has(id)) nodes.set(id, {id, textContent: '', hidden: false, value: '', open: false, inert: false, children: [],
+            parentElement: {hidden: false}, setAttribute() {}, addEventListener() {}, append() {}, remove() {},
+            replaceChildren(...items) { this.children = items; }, querySelectorAll: () => []});
+        return nodes.get(id);
+    };
+    const calls = [], messages = [];
+    const sdk = {logLevel() {}, create(tenant, environment, callback) {
+        const fields = [];
+        const state = () => callback(Object.fromEntries(fields.map(field => [field.name, {isValid: true, isTouched: true, bin: '411111', cardType: 'visa'}])));
+        return {
+            field(selector, options) { fields.push(options); return {promise: Promise.resolve().then(state), update() {}}; },
+            createCard(auth, success) { calls.push({api: 'cards', fields: fields.map(f => f.name)}); success(cardStatus, {errors: [{status: '403'}]}); },
+            createAliases(auth, success) {
+                calls.push({api: 'aliases', fields: fields.map(f => f.name), defaults: fields.map(f => f.defaultValue)});
+                success(201, {card_number: 'tok_sandbox_panfixture123', card_cvc: 'tok_sandbox_cvcfixture123'});
+            },
+            unmount() {}};
+    }};
+    const context = vm.createContext({console, setTimeout, clearTimeout, VGSCollect: sdk,
+        document: {getElementById: element, querySelectorAll: () => [],
+            createElement: () => ({append() {}, remove() {}, setAttribute() {}, addEventListener() {}}),
+            head: {append(script) { script.onload(); }}},
+        chrome: {runtime: {getURL: path => 'chrome-extension://fixture/' + path, sendMessage: async message => {
+            messages.push(message);
+            return message.type === 'getCollectToken' ? {ok: true, environment: message.environment, tenantId: message.tenantId,
+                method: message.method, accessToken: 'fixture-transient-token'} : {ok: true, cards: []};
+        }}}});
+    context.globalThis = context;
+    vm.runInContext(readFileSync(new URL('./session-proxy-extension/collect-card.js', import.meta.url), 'utf8') + '\nglobalThis.collectCard = collectCard;', context);
+    const settled = () => new Promise(resolve => setTimeout(resolve, 5));
+    return {form: context.collectCard, calls, messages, settled, status: () => element('collect-status').textContent,
+        expiryHidden: () => element('collect-expiry-row').hidden};
+}
+const scopes = (...names) => names.map(name => ({name, granted: true}));
+
+test('a card the Cards API refuses for the tenant is stored through the alias API on the next attempt', async () => {
+    const f = cardForm(403);
+    const account = {connected: true, environment: 'sandbox', tenantId: 'tntFixture', scopes: scopes('cards:create', 'aliases:write')};
+    await f.form.open('sandbox', account, () => {}, 'visa4111');
+    await f.settled();
+    assert.equal(f.expiryHidden(), false);
+    const refusal = await f.form.submit().catch(error => error);
+    assert.equal(refusal.retry, true);
+    assert.match(refusal.message, /Cards API refused this tenant \(HTTP 403\).*alias API/);
+    assert.deepEqual(f.calls, [{api: 'cards', fields: ['pan', 'cvc', 'exp-date']}]);
+    // The form is open again with alias fields, the same public test card, and a line saying why.
+    await f.settled();
+    assert.equal(f.form.ready, true);
+    assert.equal(f.expiryHidden(), true);
+    const result = await f.form.submit();
+    assert.deepEqual(f.calls[1], {api: 'aliases', fields: ['card_number', 'card_cvc'], defaults: ['4111111111111111', '123']});
+    assert.deepEqual(Array.from(result.aliases, a => a.alias), ['tok_sandbox_panfixture123', 'tok_sandbox_cvcfixture123']);
+    assert.deepEqual(f.messages.filter(m => m.type === 'getCollectToken').map(m => m.method), ['card', 'aliases']);
+    // Nothing is saved for a card without a card ID.
+    assert.equal(f.messages.some(m => m.type === 'saveCard'), false);
+    // The tenant is remembered: the next card goes straight to the alias API.
+    await f.form.open('sandbox', account, () => {});
+    await f.settled();
+    assert.equal(f.expiryHidden(), true);
+    assert.match(f.status(), /Cards API refused this tenant/);
+    // Another tenant is unaffected.
+    await f.form.open('sandbox', {...account, tenantId: 'tntOther'}, () => {});
+    await f.settled();
+    assert.equal(f.expiryHidden(), false);
+});
+
+test('a Cards API refusal without the alias scope, or another failure, is not retried', async () => {
+    for (const [status, names] of [[403, ['cards:create']], [500, ['cards:create', 'aliases:write']]]) {
+        const f = cardForm(status);
+        const account = {connected: true, environment: 'sandbox', tenantId: 'tntFixture', scopes: scopes(...names)};
+        await f.form.open('sandbox', account, () => {});
+        await f.settled();
+        const failure = await f.form.submit().catch(error => error);
+        assert.equal(failure.retry, undefined);
+        assert.match(failure.message, /could not create aliases/);
+        await f.settled();
+        assert.equal(f.form.ready, false);
+        assert.equal(f.calls.length, 1);
+    }
+});

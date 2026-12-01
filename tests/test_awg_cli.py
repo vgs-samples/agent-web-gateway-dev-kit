@@ -675,6 +675,43 @@ else exit 94; fi''')
         self.assertNotEqual(unknown.returncode, 0)
         self.assertIn('Saved: Fixture Proxy', unknown.stderr)
 
+    def test_a_refusal_with_the_card_scope_is_reported_as_the_tenants_not_the_accounts(self):
+        (self.state / 'sandbox.env').write_text('VGS_TENANT=tntFixture\nVGS_CLIENT_ID=fixture\nVGS_CLIENT_SECRET=fixture\n')
+        every = ['cards:create', 'cards:read', 'cards:update', 'aliases:write', 'reveal-sessions:read',
+                 'reveal-sessions:write', 'agent-gateway:read', 'agent-gateway:write']
+        token = 'e30.' + base64.urlsafe_b64encode(json.dumps({'scope': ' '.join(every)}).encode()).decode().rstrip('=') + '.sig'
+        self.script('curl', '''
+out=""
+args="$*"
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = -o ]; then shift; out="$1"; fi
+  shift
+done
+if [[ "$args" = *openid-connect/token* ]]; then
+  printf '%s' '{"access_token":"''' + token + '''"}'
+elif [[ "$args" = *sandbox.vgsapi.com/cards* ]]; then
+  printf '%s\\n' "$args" | sed -E 's/Bearer [^ ]+/Bearer <token>/' > "$FIXTURE_ROOT/card-call"
+  printf '%s' '{"errors":[{"status":"403","detail":"synthetic: no account for these credentials"}]}' > "$out"
+  printf 403
+elif [[ "$args" = *vault-api.verygoodvault.com/aliases* ]]; then
+  printf '%s' '{"data":[{"aliases":[{"alias":"tok_fixture_pan","format":"UUID"}]},{"aliases":[{"alias":"tok_fixture_cvc","format":"UUID"}]}]}' > "$out"
+  printf 201
+elif [[ "$args" = *sandbox.vgsapi.com/reveal-sessions* ]]; then
+  printf '%s' '{"data":{"id":"RSFixture","attributes":{"expires_at":"2099-01-01T00:00:00Z"}}}' > "$out"
+  printf 201
+else exit 94; fi''')
+        result = self.run_awg('session')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # The card request names the tenant, as the session request does.
+        self.assertIn('VGS-Tenant: tntFixture', (self.root / 'card-call').read_text())
+        self.assertIn('through the alias API', result.stdout)
+        # VGS's own reason is shown, then what it means and who can act on it.
+        self.assertIn('synthetic: no account for these credentials', result.stdout)
+        self.assertIn('the refusal is about tenant tntFixture, not the account', result.stdout)
+        self.assertIn('no payment account', result.stdout)
+        self.assertNotIn('service account lacks', result.stdout)
+        self.assertNotIn('setup --force', result.stdout)
+
     def test_scope_granted_as_a_role_but_absent_from_the_token_is_reported_as_such(self):
         (self.state / 'sandbox.env').write_text('VGS_TENANT=tntFixture\nVGS_CLIENT_ID=fixture\nVGS_CLIENT_SECRET=fixture\n')
         every = ['cards:create', 'cards:read', 'cards:update', 'aliases:write', 'reveal-sessions:read',
