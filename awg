@@ -260,7 +260,8 @@ explain_card_refusal() {  # explain_card_refusal <token>
   read_token_scopes "$1"
   [ -n "${SCOPES_HELD// /}" ] || return 0
   if [[ "$SCOPES_HELD" = *" cards:create "* ]]; then
-    say "  This service account has the card scope, so the Cards API itself is not enabled for tenant $2. Only VGS can enable it."
+    say "  This service account has the card scope, so the refusal is about tenant $2, not the account; VGS's answer above gives the reason."
+    say "  A tenant with no payment account is refused this way. A new service account will not help: report the organization and tenant IDs to VGS."
   elif [[ "$SCOPES_GRANTED" = *" cards:create "* ]]; then
     say "  This service account was granted cards:create, but its access token does not carry it. Only VGS can fix that; a new account is unlikely to help."
   else
@@ -290,12 +291,14 @@ store_test_aliases() {  # store_test_aliases <token> <tenant>
 }
 
 # Stores the standard VGS test card so the session has fresh aliases. Never a real card.
-store_test_card() {  # store_test_card <token>
+# The tenant is named in the request, as the Control Panel helper and the session call do.
+store_test_card() {  # store_test_card <token> <tenant>
   local response code year
   response=$(mktemp "$STATE_DIR/card.XXXXXX")
   year=$(( ($(date +%Y) + 3) % 100 ))   # the cards API takes a two-digit year
   code=$(curl -sS -o "$response" -w '%{http_code}' -X POST "$API/cards" \
-    -H "Authorization: Bearer $1" -H 'Content-Type: application/vnd.api+json' -H 'Accept: application/vnd.api+json' \
+    -H "Authorization: Bearer $1" -H "VGS-Tenant: $2" \
+    -H 'Content-Type: application/vnd.api+json' -H 'Accept: application/vnd.api+json' \
     -d "$(jq -n --argjson y "$year" '{data:{attributes:{pan:"4111111111111111",cvc:"123",exp_month:12,exp_year:$y}}}')") || code=000
   if { [ "$code" = 201 ] || [ "$code" = 303 ]; } && jq -e '.data.attributes.pan_alias' "$response" >/dev/null 2>&1; then
     jq '.data | {card_id: .id, pan_alias: .attributes.pan_alias, cvc_alias: .attributes.cvc_alias,
@@ -324,7 +327,7 @@ cmd_session() {
   report_account_scopes "$token"
 
   # AWG_CARD_STORE=aliases skips the Cards API, for tenants without it.
-  if [ "${AWG_CARD_STORE:-}" != aliases ] && store_test_card "$token"; then
+  if [ "${AWG_CARD_STORE:-}" != aliases ] && store_test_card "$token" "$tenant"; then
     say "Stored the VGS test card (4111 … 1111) and got fresh aliases."
   elif store_test_aliases "$token" "$tenant"; then
     say "Stored the test card (4111 … 1111) through the alias API. The session has the number and the CVC; this is not an error and nothing else is needed."

@@ -27,6 +27,8 @@ SCOPES = (
     "agent-gateway:read", "agent-gateway:write",
 )
 TEMPLATE = "agent-web-gateway-admin"
+LOOKUP_SECONDS = 60  # one tenant lookup; a slow or refused lookup never stops setup
+LOOKUP_LIMIT = 4     # other Sandbox tenants examined when the first choice cannot store cards
 
 
 class SetupError(Exception):
@@ -70,11 +72,14 @@ class CLI:
         # A personal login must not silently become inherited service-account auth.
         self.environment = {k: v for k, v in os.environ.items() if not k.startswith("VGS_")}
 
-    def run(self, args, filename):
+    def run(self, args, filename, timeout=None):
         output = self.directory / filename
         with output.open("w") as stdout, (self.directory / (filename + ".stderr")).open("w") as stderr:
-            result = subprocess.run([self.executable, *args], cwd=self.directory,
-                                    env=self.environment, stdout=stdout, stderr=stderr)
+            try:
+                result = subprocess.run([self.executable, *args], cwd=self.directory, env=self.environment,
+                                        stdout=stdout, stderr=stderr, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                raise SetupError(f"VGS CLI {' '.join(args[:2])} did not answer in {timeout} seconds.") from None
         if result.returncode:
             # A positive exit code is the CLI reporting an error; a signal is an interruption.
             raise (CLIRejected if result.returncode > 0 else SetupError)(f"VGS CLI {' '.join(args[:2])} failed. Inspect {output.name}.stderr in the private setup directory.")
@@ -106,7 +111,8 @@ def choose_organization(document, requested=None, prompt=input):
     return requested
 
 
-def choose_tenant(document, organization, requested=None):
+def sandbox_tenants(document, organization):
+    """The organization's Sandbox tenants in selection order, as (not the dedicated tenant, tenant ID)."""
     candidates = []
     for item in document.get("data", []):
         attributes = item.get("attributes", {})
@@ -115,12 +121,58 @@ def choose_tenant(document, organization, requested=None):
         if (owner == organization and attributes.get("environment") == "SANDBOX"
                 and re.fullmatch(r"tnt[A-Za-z0-9]+", tenant)):
             candidates.append((attributes.get("name") != "Agent Web Gateway Dev Kit", tenant))
+    return sorted(candidates)
+
+
+def choose_tenant(document, organization, requested=None):
+    candidates = sandbox_tenants(document, organization)
     allowed = {tenant for _, tenant in candidates}
     if requested and requested not in allowed:
         raise SetupError("The requested tenant is not a Sandbox tenant in the confirmed organization.")
     if not candidates:
         raise SetupError("This organization has no accessible Sandbox tenant. Have its administrator provision one, then retry.")
-    return requested or sorted(candidates)[0][1]
+    return requested or candidates[0][1]
+
+
+def has_payment_account(cli, tenant):
+    """Whether VGS lists a payment account for the tenant, which the Cards API looks up. None if the CLI cannot say."""
+    try:
+        data = read_yaml(cli.run(["get", "tenant", "--tenant", tenant], f"tenant-{tenant}.yaml", timeout=LOOKUP_SECONDS)).get("data")
+    except SetupError:
+        return None
+    accounts = data.get("accounts") if isinstance(data, dict) else None
+    return bool(accounts) if isinstance(accounts, list) else None
+
+
+def reads_sessions(cli, tenant):
+    """Whether this login can read the tenant's reveal sessions, the same read setup checks for the new account."""
+    try:
+        cli.run(["get", "reveal-sessions", "--tenant", tenant], f"sessions-{tenant}.yaml", timeout=LOOKUP_SECONDS)
+        return True
+    except SetupError:
+        return False
+
+
+def tenant_that_stores_cards(cli, document, organization, tenant, requested=None):
+    """The tenant setup chose, unless VGS shows it cannot store cards and another Sandbox tenant can.
+
+    A tenant without a payment account answers the Cards API with 403 whatever the service account holds.
+    Setup moves only on evidence: the other tenant has that account and its reveal sessions can be read.
+    A requested tenant and the dedicated one are kept; the kit then stores the test card through the alias API.
+    """
+    if has_payment_account(cli, tenant) is not False:
+        return tenant
+    candidates = sandbox_tenants(document, organization)
+    kept = requested or (False, tenant) in candidates
+    for _, other in ([] if kept else candidates[:LOOKUP_LIMIT + 1]):
+        if other != tenant and has_payment_account(cli, other) and reads_sessions(cli, other):
+            print(f"Sandbox tenant {tenant} has no payment account, so its Cards API refuses cards. "
+                  f"Choosing {other}, which has one.")
+            return other
+    print(f"Note: Sandbox tenant {tenant} has no payment account, so its Cards API refuses cards.")
+    print("      The kit stores the test card through the alias API instead; nothing else is needed.")
+    print("      To use the Cards API on this tenant, report the organization and tenant IDs to VGS.")
+    return tenant
 
 
 def missing_scopes(token):
@@ -253,7 +305,10 @@ def onboard(state, executable, organization=None, tenant=None, force=False):
         cli = CLI(executable, directory)
         cli.login()
         organization = choose_organization(read_yaml(cli.run(["get", "organizations"], "organizations.yaml")), organization)
-        tenant = choose_tenant(read_yaml(cli.run(["get", "tenants"], "tenants.yaml")), organization, tenant)
+        tenants = read_yaml(cli.run(["get", "tenants"], "tenants.yaml"))
+        requested = tenant
+        tenant = choose_tenant(tenants, organization, requested)
+        tenant = tenant_that_stores_cards(cli, tenants, organization, tenant, requested)
         print(f"Using Sandbox tenant {tenant} in organization {organization}.", flush=True)
         # VGS rejects service-account names longer than 20 characters.
         template = account_definition(cli, tenant, "awg-kit-" + directory.name[:12])

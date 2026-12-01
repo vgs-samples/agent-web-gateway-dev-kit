@@ -288,7 +288,8 @@ el('create-aliases').addEventListener('click',async()=>{
         renderCardOperation({...result,status:'complete'});
     } catch (error) {
         el('card-notice').textContent=error.message;
-        el('add-card-panel').hidden=true; el('add-card').focus();
+        // After a Cards API refusal the form is already open again for the alias API: keep it on screen.
+        if (!error.retry) { el('add-card-panel').hidden=true; el('add-card').focus(); }
     }
     renderCreation();
 });

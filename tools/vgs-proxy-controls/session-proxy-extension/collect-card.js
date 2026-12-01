@@ -10,9 +10,18 @@ const collectCard = (() => {
     // A card saved by the local helper: its ID, number alias, BIN and last four digits. Only its security code is entered again.
     let saved = null, savedCards = [], panField, cvcField;
     const node = id => document.getElementById(id);
-    // The Cards API is the default; the vault alias API is only for accounts without a card scope.
-    const method = account => !account?.connected ? null : account.cardsWriteGranted || account.scopes?.some(s => s.name === 'cards:create' && s.granted) ? 'card'
-        : account.scopes?.some(s => s.name === 'aliases:write' && s.granted) ? 'aliases' : null;
+    // The Cards API is the default. The vault alias API is for accounts without a card scope, and for a tenant
+    // whose Cards API answered 403 to an account that has the scope: the refusal is the tenant's, so it is not tried again.
+    const refused = new Set();
+    const tenantKey = account => account?.environment + '/' + account?.tenantId;
+    const cardScope = account => !!(account.cardsWriteGranted || account.scopes?.some(s => s.name === 'cards:create' && s.granted));
+    const aliasScope = account => !!account?.scopes?.some(s => s.name === 'aliases:write' && s.granted);
+    const method = account => !account?.connected ? null : cardScope(account) && !(aliasScope(account) && refused.has(tenantKey(account))) ? 'card'
+        : aliasScope(account) ? 'aliases' : null;
+    const entryPrompt = () => saved ? 'Enter the security code for the saved card.'
+        : context?.method === 'aliases' && refused.has(tenantKey(cardAccount)) ? 'Enter your card details in the secure fields. The Cards API refused this tenant, so they are stored through the alias API.'
+        : 'Enter your card details in the secure fields.';
+    let prefilled;
     const allowed = account => !!method(account);
     const canUpdate = account => !!account?.connected && (account.cardsWriteGranted || account.scopes?.some(s => s.name === 'cards:update' && s.granted));
     const aliasPattern = environment => 'tok_' + {dev:'(?:dev|sandbox)',sandbox:'sandbox',live:'live'}[environment] + '_[A-Za-z0-9_]{8,200}';
@@ -67,7 +76,7 @@ const collectCard = (() => {
         // Invalidate callbacks before unmount (which itself emits a state update).
         try { previous?.unmount(); } catch (_) { /* The DOM is cleared below. */ }
         node('collect-pan').replaceChildren(); node('collect-cvc').replaceChildren(); node('collect-expiry').replaceChildren();
-        notice = ''; context = null; cardAccount = null; saved = null; savedCards = []; drawSaved(); render();
+        notice = ''; context = null; cardAccount = null; saved = null; savedCards = []; prefilled = undefined; drawSaved(); render();
     }
     async function library(environment) {
         const key = environment === 'dev' ? 'dev' : 'public';
@@ -93,7 +102,7 @@ const collectCard = (() => {
     }
     async function open(environment, account, onChange, testCard, savedCard) {
         if (testCard !== undefined && (!['dev','sandbox'].includes(environment) || !Object.hasOwn(testCards,testCard))) return;
-        reset(); changed = onChange; cardAccount = account; saved = savedCard && canUpdate(account) ? savedCard : null;
+        reset(); changed = onChange; cardAccount = account; saved = savedCard && canUpdate(account) ? savedCard : null; prefilled = testCard;
         // A saved card is refreshed with Collect's updateCard: only its security code is collected.
         context = {environment, tenantId: account.tenantId, method: saved ? 'update' : method(account)};
         // Only these public test fixtures are ever passed as default values.
@@ -132,7 +141,7 @@ const collectCard = (() => {
                 if (loaded && !submitting) {
                     notice = valid() ? 'Ready to create aliases.' : (pan.isTouched || cvc.isTouched)
                         ? 'Check the card details. For a different number of digits, adjust Card lengths.'
-                        : saved ? 'Enter the security code for the saved card.' : 'Enter your card details in the secure fields.';
+                        : entryPrompt();
                 }
                 render(); changed();
             });
@@ -146,7 +155,7 @@ const collectCard = (() => {
             await Promise.all(fields.map(field => field.promise));
             if (current !== generation) return;
             clearTimeout(mountTimer); loaded = true;
-            notice = saved ? 'Enter the security code for the saved card.' : 'Enter your card details in the secure fields.'; render(); changed();
+            notice = entryPrompt(); render(); changed();
         } catch (_) {
             if (current !== generation) return;
             reset(); notice = 'VGS secure fields could not load. Check the connection and proxy settings, then retry.'; render(); changed();
@@ -155,6 +164,9 @@ const collectCard = (() => {
     async function submit() {
         if (!valid() || submitting) throw new Error('Check both secure fields before creating aliases.');
         const current = generation, selected = {...context}, card = saved;
+        // Kept for the alias fallback: reset() clears them before the form is opened again.
+        const account = cardAccount, onChange = changed, testCard = prefilled;
+        let fallback = false;
         const bin = card ? card.bin : metadata.bin, panLength = Number(node('collect-pan-length').value), cvcLength = Number(node('collect-cvc-length').value);
         submitting = true; notice = 'Creating aliases with VGS…'; render(); changed();
         try {
@@ -168,6 +180,12 @@ const collectCard = (() => {
                 const finish = (status, result) => {
                     clearTimeout(timer);
                     if ((Number(status) >= 200 && Number(status) < 300) || (selected.method === 'card' && Number(status) === 303)) resolve(result);
+                    else if (Number(status) === 403 && selected.method === 'card' && aliasScope(account)) {
+                        // The hosted fields are named for the Cards API and their values cannot be read back,
+                        // so the form is opened again for the alias API and the card is entered once more.
+                        fallback = true;
+                        reject(Object.assign(new Error('The Cards API refused this tenant (HTTP 403), so the card was not stored. Enter it again to store it through the alias API.'), {retry:true}));
+                    }
                     else reject(new Error('VGS could not create aliases. Check the account permissions and connection, then add the card again.'));
                 };
                 const failure = () => {
@@ -210,7 +228,14 @@ const collectCard = (() => {
                 {alias:panAlias,format:'card_number',storage:'PERSISTENT',bin,length,...source},
                 {alias:cvcAlias,format:'card_cvc',storage:'VOLATILE',length:codeLength,...source}]};
 
-        } finally { reset(); changed(); }
+        } finally {
+            const unchanged = current === generation;
+            reset(); changed();
+            if (fallback) {
+                refused.add(tenantKey(account));
+                if (unchanged) void open(selected.environment, account, onChange, testCard);
+            }
+        }
     }
     for (const id of ['collect-pan-length','collect-cvc-length']) node(id).addEventListener('change',()=>{lengthsEdited=true;updateLengths();});
     for (const button of node('collect-test-cards').querySelectorAll('button')) button.addEventListener('click',()=>{
