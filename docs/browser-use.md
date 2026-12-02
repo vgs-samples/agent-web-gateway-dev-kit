@@ -34,6 +34,12 @@ PY
 
 Browser Use releases change quickly, so pin the version you test with. These examples follow `browser-use==1.0.8rc1`, which needs Python 3.11 or newer.
 
+## Test browsing with a text-only session
+
+Run `./awg browser-use --text https://<test-host>/<test-path>` for a browsing test that does not involve checkout. The kit creates a short-lived session with a synthetic text alias under `aliases`. The source value is stored as a volatile Vault alias. `./awg start --text` opens the same session and Control Panel for manual testing.
+
+For response redaction, bind a Sandbox `route.response` function to the test host, method, and path. The text session starts the browser and supplies the test alias. The bound function handles the response redaction. Use **Control Panel → Recording** to capture the test request and inspect `response.content.text` in the matching HAR entry. Read the rendered page through Browser Use to confirm what the agent can read. See [testing and debugging](reference/developer-guide.md#testing-and-debugging) and [recording](control-panel.md#automatic-test-recording).
+
 ## Give the agent the stand-ins
 
 Give the agent the session's stand-ins, never a real card or the vault aliases. VGS replaces the stand-ins on the way to an approved destination. The Control Panel shows them, and the saved session file has them under `data.attributes.cards`.

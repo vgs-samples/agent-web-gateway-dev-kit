@@ -302,6 +302,14 @@ else exit 93; fi''')
         result = self.run_awg('browser-use', 'https://example.com/checkout')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('--cdp-port 9222 https://example.com/checkout', (self.root / 'browser-args').read_text())
+        text_session = self.state / 'sessions/RSText.json'
+        text_session.write_text(json.dumps({'data': {'id': 'RSText', 'attributes': {'expires_at': '2099-01-01T00:00:00Z',
+                                                                                   'allowed_hosts': ['example.com']}}}))
+        (self.state / 'latest-text-session').write_text(str(text_session))
+        result = self.run_awg('browser-use', '--text', 'https://example.com/browsing')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.root / 'browser-args').read_text().splitlines()[-1]
+                        .endswith(f'--session {text_session} --cdp-port 9222 https://example.com/browsing'))
         self.env['AWG_CDP_PORT'] = '9333'
         self.assertEqual(self.run_awg('browser-use').returncode, 0)
         self.assertTrue((self.root / 'browser-args').read_text().strip().endswith('--cdp-port 9333'))
@@ -312,6 +320,8 @@ else exit 93; fi''')
         self.assertNotIn('--cdp-port', (self.root / 'browser-args').read_text())
         refused = self.run_awg('browser-use', '--nope')
         self.assertIn('unknown option for browser-use', refused.stderr)
+        self.assertIn('--text is available for local Browser Use.',
+                      self.run_awg('browser-use', '--cloud', '--text').stderr)
 
     def test_browser_use_cloud_passes_the_session_as_a_custom_proxy_and_cleans_up(self):
         (self.state / 'sandbox.env').write_text('VGS_TENANT=tntFixture\nVGS_CLIENT_ID=fixture\nVGS_CLIENT_SECRET=fixture\n')
@@ -588,6 +598,44 @@ else exit 93; fi''')
         self.assertNotIn('fixture-proxy-secret', refused.stdout + refused.stderr)
         self.assertIn('-X DELETE https://api.browserbase.com/v1/certificates/cert-fixture', (self.root / 'calls').read_text())
         self.assertEqual([path.name for path in self.state.glob('browserbase*')], ['browserbase-key'])
+
+    def test_text_session_omits_cards_and_preserves_the_checkout_session(self):
+        (self.state / 'sandbox.env').write_text('VGS_TENANT=tntFixture\nVGS_CLIENT_ID=fixture\nVGS_CLIENT_SECRET=fixture\n')
+        card_pointer = self.state / 'latest-session'
+        card_pointer.write_text('existing-checkout-session.json\n')
+        self.script('curl', '''
+out=""
+target=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) shift; out="$1" ;;
+    @*) cp "${1#@}" "$FIXTURE_ROOT/text-session-request" ;;
+    https://*) target="$1" ;;
+  esac
+  shift
+done
+case "$target" in
+  */openid-connect/token)
+    printf '%s' '{"access_token":"e30.eyJzY29wZSI6ImFsaWFzZXM6d3JpdGUgcmV2ZWFsLXNlc3Npb25zOndyaXRlIn0.sig"}' ;;
+  */aliases)
+    printf '%s' '{"data":[{"aliases":[{"alias":"tok_fixture_text","format":"UUID"}]}]}' > "$out"
+    printf 201 ;;
+  */reveal-sessions)
+    printf '%s' '{"data":{"id":"RSText","attributes":{"expires_at":"2099-01-01T00:00:00Z"}}}' > "$out"
+    printf 201 ;;
+  *) exit 94 ;;
+esac''')
+
+        result = self.run_awg('session', '--text', 'echo.example.test')
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads((self.root / 'text-session-request').read_text())['data']['attributes'], {
+            'aliases': [{'alias': 'tok_fixture_text', 'format': 'text', 'storage': 'VOLATILE', 'label': 'browsing-test'}],
+            'allowed_hosts': ['echo.example.test'],
+        })
+        self.assertEqual(card_pointer.read_text(), 'existing-checkout-session.json\n')
+        self.assertEqual((self.state / 'latest-text-session').read_text().strip(),
+                         str(self.state / 'sessions' / 'RSText.json'))
 
     def test_session_uses_alias_api_when_cards_api_refuses(self):
         (self.state / 'sandbox.env').write_text('VGS_TENANT=tntFixture\nVGS_CLIENT_ID=fixture\nVGS_CLIENT_SECRET=fixture\n')

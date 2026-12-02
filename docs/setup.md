@@ -31,6 +31,8 @@ If the Cards API answers `403` for the test card, `./awg start` stores the same 
 
 If the saved credentials belong to a service account that setup did not create, `./awg start` lists the scopes it lacks before making any call and works with the ones it has. Sessions need `reveal-sessions:write`; the test card needs `cards:create`, `cards:write` or `aliases:write`.
 
+For browsing tests that do not involve a card, use `./awg start --text <url>` or `./awg browser-use --text <url>`. This workflow needs `aliases:write` and `reveal-sessions:write`. See [text-only sessions](browser-use.md#test-browsing-with-a-text-only-session).
+
 These scopes support test-card storage, sessions, and gateway authoring. They do not grant PCI card reads, card deletion, or tenant-preference changes. Your personal login needs permission to create the service account in that organization. See the [VGS service-account CLI documentation](https://docs.verygoodsecurity.com/enterprise-platform/access-management/service-accounts-for-programmatic-access/creating-service-accounts-using-the-vgs-cli).
 
 The creation response contains the one-time client secret. Setup captures stdout and stderr privately, authenticates the new account, and checks read access to Sandbox sessions and destinations. It only replaces the kit's saved credentials after those checks succeed. It does not create a reveal session, tokenize a card, enable a binding, or submit a payment during setup.
