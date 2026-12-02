@@ -4,11 +4,11 @@
 #   ./awg test                 run the kit's offline tests (no credentials, nothing sent to VGS)
 #   ./awg setup [--organization AC…]  log in and provision Sandbox credentials
 #   ./awg credentials [dev|sandbox|live]  list saved credential files (never their contents)
-#   ./awg session [hosts]      create a reveal session for a test card (hosts: comma-separated)
-#   ./awg start [url]          one step: session + control panel helper + CloakBrowser
+#   ./awg session [--text] [hosts]  create a test-card or synthetic text session (hosts: comma-separated)
+#   ./awg start [--text] [url]      one step: session + control panel helper + CloakBrowser
 #   ./awg kernel [url]         session + a Kernel cloud browser routed through it (asks for your Kernel API key once)
 #   ./awg <provider>-login     save or replace an API key: kernel-login, browser-use-login, browserbase-login
-#   ./awg browser-use [url]    ./awg start, plus a Chrome DevTools address for a Browser Use agent (--cloud: their cloud browser; asks for your API key once)
+#   ./awg browser-use [--text] [url]  ./awg start, plus a local Chrome DevTools address (--cloud: their cloud browser; asks for your API key once)
 #   ./awg browserbase [url]    session + a Browserbase cloud browser routed through it (asks for your Browserbase API key once)
 #   ./awg panel [options]      start only the control panel helper (options of start-proxy-controls.py)
 #   ./awg browser [options]    open only CloakBrowser with the control panel (--session FILE [url])
@@ -38,6 +38,7 @@ CREDENTIALS="$STATE_DIR/$ENVIRONMENT.env"
 SESSIONS_DIR="$STATE_DIR/sessions"
 CARD_FILE="$STATE_DIR/card.json"
 LATEST="$STATE_DIR/latest-session"
+LATEST_TEXT="$STATE_DIR/latest-text-session"
 EGRESS_FILE="$STATE_DIR/.proxy-controls-egress.json"
 HELPER_LOG="$STATE_DIR/helper.log"
 PROFILE_DIR="$STATE_DIR/cloak-profile"
@@ -213,7 +214,11 @@ session_alive() {  # session_alive <file>; with AWG_EGRESS set, the session must
     | $proxy != null and $own.hostname == $proxy.hostname and $own.port == $proxy.port' "$1" >/dev/null 2>&1
 }
 
-latest_session() { [ -f "$LATEST" ] && cat "$LATEST" || true; }
+latest_session() {
+  local pointer="$LATEST"
+  [ "${1:-}" != --text ] || pointer="$LATEST_TEXT"
+  [ -f "$pointer" ] && cat "$pointer" || true
+}
 
 # Scopes carried by an access token, space-separated; empty if the token cannot be read.
 token_scopes() {  # token_scopes <token>
@@ -311,7 +316,27 @@ store_test_card() {  # store_test_card <token> <tenant>
   return 1
 }
 
+text_session_parts() {  # text_session_parts <token> <tenant>
+  local response code
+  response=$(mktemp "$STATE_DIR/text.XXXXXX")
+  code=$(curl -sS -o "$response" -w '%{http_code}' -X POST "https://$2.sandbox.vault-api.verygoodvault.$DOMAIN/aliases" \
+    -H "Authorization: Bearer $1" -H 'Content-Type: application/json' \
+    -d '{"data":[{"value":"awg-synthetic-browsing-fixture","format":"UUID","storage":"VOLATILE"}]}') || code=000
+  if [ "$code" != 201 ] || ! jq -ec '
+      [.data[0].aliases[] | select(.format == "UUID") | .alias
+        | select(type == "string" and length > 0)][0]
+      | select(. != null)
+      | {aliases: [{alias: ., format: "text", storage: "VOLATILE", label: "browsing-test"}]}
+    ' "$response"; then
+    rm -f "$response"
+    return 1
+  fi
+  rm -f "$response"
+}
+
 cmd_session() {
+  local mode="" pointer="$LATEST" parts
+  if [ "${1:-}" = --text ]; then mode=--text; pointer="$LATEST_TEXT"; shift; fi
   local hosts="${1:-}" token tenant request response code id file
   for tool in curl jq; do have "$tool" || fail "$tool is required. Install it with your package manager (macOS: brew install $tool)."; done
   need_credentials
@@ -326,39 +351,45 @@ cmd_session() {
   token=$(access_token)
   report_account_scopes "$token"
 
-  # AWG_CARD_STORE=aliases skips the Cards API, for tenants without it.
-  if [ "${AWG_CARD_STORE:-}" != aliases ] && store_test_card "$token" "$tenant"; then
-    say "Stored the VGS test card (4111 … 1111) and got fresh aliases."
-  elif store_test_aliases "$token" "$tenant"; then
-    say "Stored the test card (4111 … 1111) through the alias API. The session has the number and the CVC; this is not an error and nothing else is needed."
-    if [ -n "${CARD_ERROR:-}" ]; then
-      say "  For reference, the Cards API was not used because it answered $CARD_ERROR."
-      explain_card_refusal "$token" "$tenant"
-    fi
-  elif [ -f "$CARD_FILE" ]; then
-    jq '.fresh = false' "$CARD_FILE" > "$CARD_FILE.tmp" && mv "$CARD_FILE.tmp" "$CARD_FILE"
-    say "Could not store the test card just now (Cards API: $CARD_ERROR; alias API: $ALIAS_ERROR)."
-    explain_card_refusal "$token" "$tenant"
-    say "Using the card number alias saved earlier (no CVC)."
+  if [ "$mode" = --text ]; then
+    parts=$(text_session_parts "$token" "$tenant") || fail "could not store a synthetic text alias for the browsing session."
+    say "Stored a synthetic text alias for the browsing session."
   else
-    say "Cards API answered: $CARD_ERROR"
-    say "Alias API answered: $ALIAS_ERROR"
-    explain_card_refusal "$token" "$tenant"
-    fail "could not store a test card with either API.
+    # AWG_CARD_STORE=aliases skips the Cards API, for tenants without it.
+    if [ "${AWG_CARD_STORE:-}" != aliases ] && store_test_card "$token" "$tenant"; then
+      say "Stored the VGS test card (4111 … 1111) and got fresh aliases."
+    elif store_test_aliases "$token" "$tenant"; then
+      say "Stored the test card number and CVC through the alias API."
+      if [ -n "${CARD_ERROR:-}" ]; then
+        say "  For reference, the Cards API was not used because it answered $CARD_ERROR."
+        explain_card_refusal "$token" "$tenant"
+      fi
+    elif [ -f "$CARD_FILE" ]; then
+      jq '.fresh = false' "$CARD_FILE" > "$CARD_FILE.tmp" && mv "$CARD_FILE.tmp" "$CARD_FILE"
+      say "Could not store the test card just now (Cards API: $CARD_ERROR; alias API: $ALIAS_ERROR)."
+      explain_card_refusal "$token" "$tenant"
+      say "Using the card number alias saved earlier (no CVC)."
+    else
+      say "Cards API answered: $CARD_ERROR"
+      say "Alias API answered: $ALIAS_ERROR"
+      explain_card_refusal "$token" "$tenant"
+      fail "could not store a test card with either API.
        Or save your own aliases as $CARD_FILE:
        {\"pan_alias\": \"tok_sandbox_…\", \"bin\": \"411111\", \"length\": 16}"
+    fi
+    parts=$(jq -c '
+      {label: "main", number: {alias: .pan_alias, bin: .bin, length: .length}}
+      + (if .fresh == true and .cvc_alias then {cvc: {alias: .cvc_alias, length: 3, storage: "VOLATILE"}} else {} end)
+      | {cards: [.]}' "$CARD_FILE")
   fi
 
   # The request can hold the egress proxy's password, so it goes to curl as a private file.
   request=$(mktemp "$SESSIONS_DIR/new.XXXXXX")
-  jq -n --arg hosts "$hosts" --slurpfile c "$CARD_FILE" --arg egress "${AWG_EGRESS:-}" \
+  printf '%s\n' "$parts" | jq --arg hosts "$hosts" --arg egress "${AWG_EGRESS:-}" \
     --slurpfile saved "$([ -n "${AWG_EGRESS:-}" ] && printf '%s' "$EGRESS_FILE" || printf /dev/null)" '
-    ($c[0]) as $card
-    | ([$saved[0].profiles[]? | select((.name | ascii_downcase) == ($egress | ascii_downcase))][0].proxy) as $proxy
-    | {label: "main", number: {alias: $card.pan_alias, bin: $card.bin, length: $card.length}}
-      + (if $card.fresh == true and $card.cvc_alias then {cvc: {alias: $card.cvc_alias, length: 3, storage: "VOLATILE"}} else {} end) as $entry
+    ([$saved[0].profiles[]? | select((.name | ascii_downcase) == ($egress | ascii_downcase))][0].proxy) as $proxy
     | {data: {type: "reveal-sessions", attributes:
-        ({cards: [$entry]} + (if $hosts == "" then {} else {allowed_hosts: ($hosts | split(","))} end)
+        (. + (if $hosts == "" then {} else {allowed_hosts: ($hosts | split(","))} end)
          + (if $proxy then {egress_proxy_settings: $proxy} else {} end))}}' > "$request"
   response=$(mktemp "$SESSIONS_DIR/new.XXXXXX")
   code=$(curl -sS -o "$response" -w '%{http_code}' "$API/reveal-sessions" \
@@ -367,6 +398,9 @@ cmd_session() {
   if [ "$code" != 201 ]; then
     say "VGS answered HTTP $code:"
     jq -c '.errors // .' "$response" 2>/dev/null | cut -c1-500 || true
+    if [ "$mode" != --text ] && jq -e 'any(.errors[]?; .code == "missing_card_number")' "$response" >/dev/null 2>&1; then
+      say "For browsing tests without checkout, run './awg start --text' or './awg browser-use --text'."
+    fi
     rm -f "$response" "$request"
     [ "$code" != 403 ] || say "A 403 here means the service account lacks reveal-sessions:write, or Agent Web Gateway is not enabled for tenant $tenant."
     fail "the session was not created."
@@ -376,7 +410,7 @@ cmd_session() {
   mv "$response" "$file"
   # The Control Panel reads the egress proxy's credentials for this session from its saved request.
   if [ -n "${AWG_EGRESS:-}" ]; then mv "$request" "$SESSIONS_DIR/$id.request.json"; else rm -f "$request"; fi
-  printf '%s' "$file" > "$LATEST"
+  printf '%s' "$file" > "$pointer"
   jq '{id: .data.id, expires_at: .data.attributes.expires_at, allowed_hosts: (.data.attributes.allowed_hosts // []),
        unlisted_host_mode: .data.attributes.unlisted_host_mode}
       + ((.data.attributes.egress_proxy_settings // {}) | if .hostname then {egress_proxy: "\(.hostname):\(.port)"} else {} end)' "$file"
@@ -422,6 +456,8 @@ close_earlier_browser() {
 }
 
 cmd_start() {
+  local mode=""
+  if [ "${1:-}" = --text ]; then mode=--text; shift; fi
   local url="${1:-}" host="" session helper_pid extension
   for tool in curl jq openssl; do have "$tool" || fail "$tool is required. Install it with your package manager (macOS: brew install $tool)."; done
   need_uv
@@ -429,13 +465,13 @@ cmd_start() {
   need_cloak_license
   close_earlier_browser
   [ -z "$url" ] || host=$(printf '%s' "$url" | sed -E 's#^[a-z]+://##; s#[/:?].*$##')
-  session=$(latest_session)
+  session=$(latest_session "$mode")
   if session_alive "$session" && { [ -z "$host" ] || jq -e --arg h "$host" '(.data.attributes.allowed_hosts // []) | index($h)' "$session" >/dev/null; }; then
     say "Using the current session: $(basename "$session" .json)"
   else
     say "Creating a reveal session${host:+ for $host}..."
-    cmd_session "$host"
-    session=$(latest_session)
+    cmd_session ${mode:+"$mode"} "$host"
+    session=$(latest_session "$mode")
   fi
 
   say ""
@@ -770,12 +806,19 @@ bu_browser_body() {  # bu_browser_body <session file> <extension id or empty>
 # By default this is ./awg start with that address open: the local browser, on the session, with the full
 # Control Panel. --cloud starts the browser in Browser Use Cloud instead.
 cmd_browser_use() {
-  if [ "${1:-}" = --cloud ]; then shift; cmd_browser_use_cloud "$@"; return; fi
+  if [ "${1:-}" = --cloud ]; then
+    shift
+    [ "${1:-}" != --text ] || fail "--text is available for local Browser Use."
+    cmd_browser_use_cloud "$@"
+    return
+  fi
   case "${1:-}" in
-    --help|-h) say "Usage: ./awg browser-use [--cloud] [url]
+    --help|-h) say "Usage: ./awg browser-use [--text | --cloud] [url]
 Open the kit's browser on a reveal session with Chrome DevTools on 127.0.0.1:\${AWG_CDP_PORT:-9222},
 for a Browser Use agent:  Browser(cdp_url='http://127.0.0.1:9222')
+--text starts the local browser on a synthetic text-only session.
 --cloud starts a Browser Use cloud browser on the session instead. The first run asks for your API key and saves it."; return ;;
+    --text) ;;
     --*) fail "unknown option for browser-use: $1" ;;
   esac
   [[ "${AWG_CDP_PORT:=9222}" =~ ^[0-9]+$ ]] || fail "AWG_CDP_PORT must be a port number."
