@@ -485,7 +485,12 @@ elif [[ "$args" = *"-X POST $api/sessions"* ]]; then
     printf 201
   fi
 elif [[ "$args" = *"-X GET $api/sessions/browser-fixture/debug"* ]]; then
-  printf '%s' '{"debuggerFullscreenUrl":"https://live.example/blank","pages":[{"url":"about:blank","debuggerFullscreenUrl":"https://live.example/blank"},{"url":"chrome-extension://abcdefghijklmnopabcdefghijklmnop/popup.html","debuggerFullscreenUrl":"https://live.example/fixture"},{"url":"https://example.com/checkout","debuggerFullscreenUrl":"https://live.example/site"}]}' > "$out"
+  if [ ! -f "$FIXTURE_ROOT/debug-polled" ] || [ -f "$FIXTURE_ROOT/no-panel-debug" ]; then
+    touch "$FIXTURE_ROOT/debug-polled"
+    printf '%s' '{"debuggerFullscreenUrl":"https://live.example/blank","pages":[]}' > "$out"
+  else
+    printf '%s' '{"debuggerFullscreenUrl":"https://live.example/blank","pages":[{"url":"about:blank","debuggerFullscreenUrl":"https://live.example/blank"},{"url":"chrome-extension://abcdefghijklmnopabcdefghijklmnop/popup.html","debuggerFullscreenUrl":"https://live.example/fixture"},{"url":"https://example.com/checkout","debuggerFullscreenUrl":"https://live.example/site"}]}' > "$out"
+  fi
   printf 200
 elif [[ "$args" = *"-X GET $api/sessions/browser-fixture"* ]]; then
   printf '%s' '{"status":"COMPLETED"}' > "$out"
@@ -493,6 +498,32 @@ elif [[ "$args" = *"-X GET $api/sessions/browser-fixture"* ]]; then
 elif [[ "$args" = *"-X DELETE $api/"* ]]; then
   printf 204
 else exit 94; fi'''
+
+    def test_browserbase_rejects_unusable_proxy_details_before_calling_any_api(self):
+        (self.state / 'sandbox.env').write_text('VGS_TENANT=tntFixture\nVGS_CLIENT_ID=fixture\nVGS_CLIENT_SECRET=fixture\n')
+        self.env['BROWSERBASE_API_KEY'] = 'fixture-browserbase-key'
+        self.env.pop('AWG_EGRESS', None)
+        self.script('curl', 'touch "$FIXTURE_ROOT/curl-called"; exit 94')
+        self.script('uv', 'touch "$FIXTURE_ROOT/uv-called"; exit 93')
+        session = self.state / 'RSFixture.json'
+        (self.state / 'latest-session').write_text(str(session))
+
+        for url, ca_bundle, error in (
+            ('https://proxy.example:3443', 'fixture-ca', 'no usable proxy details'),
+            ('https://user:pass@proxy.example:3443bad', 'fixture-ca', 'no usable proxy details'),
+            ('https://user:pass@proxy.example:99999', 'fixture-ca', 'no usable proxy details'),
+            ('https://user:pass@proxy.example:3443', '', 'no certificate authority'),
+        ):
+            with self.subTest(url=url, ca_bundle=ca_bundle):
+                session.write_text(json.dumps({'data': {'attributes': {
+                    'expires_at': '2099-01-01T00:00:00Z',
+                    'proxy': {'url': url, 'ca_bundle': ca_bundle},
+                }}}))
+                result = self.run_awg('browserbase')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(error, result.stderr)
+                self.assertFalse((self.root / 'curl-called').exists())
+                self.assertFalse((self.root / 'uv-called').exists())
 
     def test_browserbase_passes_the_session_as_an_external_proxy_and_cleans_up(self):
         (self.state / 'sandbox.env').write_text('VGS_TENANT=tntFixture\nVGS_CLIENT_ID=fixture\nVGS_CLIENT_SECRET=fixture\n')
@@ -547,7 +578,8 @@ else exit 93; fi''')
             'timeout': 1800, 'keepAlive': True, 'extensionId': 'ext-fixture',
             'proxies': [{'type': 'external', 'server': 'https://tntFixture.sandbox.verygoodproxy.com:3443',
                          'username': 'US@fixture', 'password': 'fixture-proxy-secret'}],
-            'proxySettings': {'caCertificates': ['cert-fixture']}})
+            'proxySettings': {'caCertificates': ['cert-fixture']},
+            'browserSettings': {'solveCaptchas': False}})
         # Browserbase sets the route, so the panel is built without the proxy permission and opened through DevTools.
         self.assertIn('--managed-route', (self.root / 'build-args').read_text())
         tabs = (self.root / 'tabs-args').read_text()
@@ -556,17 +588,20 @@ else exit 93; fi''')
             self.assertEqual((self.root / name).read_text().strip(), 'wss://connect.example/fixture-cdp-secret')
         self.assertNotIn('fixture-cdp-secret', tabs + (self.root / 'panel-id-args').read_text())
         self.assertIn('Control Panel: open in a tab', result.stdout)
-        # The live view links are for the Control Panel's tab and the website's, not the blank first tab.
-        self.assertIn('Control Panel: https://live.example/fixture', result.stdout)
-        self.assertIn('example.com: https://live.example/site', result.stdout)
+        # The Control Panel link can arrive after the first poll. The website gets its own link.
+        self.assertIn('Open the Control Panel in Browserbase. Keep this link private.\n'
+                      '  https://live.example/fixture', result.stdout)
+        self.assertIn('Website live view (keep this link private): https://live.example/site', result.stdout)
         self.assertNotIn('https://live.example/blank', result.stdout)
         self.assertIn('Browserbase browser session: browser-fixture', result.stdout)
+        self.assertIn('wss://connect.browserbase.com?apiKey=<BROWSERBASE_API_KEY>&sessionId=browser-fixture',
+                      result.stdout)
         # The browser is released and what was uploaded is removed; secrets stay out of the output and off the command line.
         calls = (self.root / 'calls').read_text()
         self.assertEqual(json.loads((self.root / 'release-body').read_text()), {'status': 'REQUEST_RELEASE'})
         for removed in ('extensions/ext-fixture', 'certificates/cert-fixture'):
             self.assertIn('-X DELETE https://api.browserbase.com/v1/' + removed, calls)
-        for secret in ('fixture-browserbase-key', 'fixture-proxy-secret'):
+        for secret in ('fixture-browserbase-key', 'fixture-proxy-secret', 'fixture-cdp-secret'):
             self.assertNotIn(secret, result.stdout + result.stderr)
         self.assertNotIn('fixture-proxy-secret', calls)
         self.assertEqual([path.name for path in self.state.glob('browserbase*')], ['browserbase-key'])
@@ -587,6 +622,14 @@ else exit 93; fi''')
         self.assertEqual([path.name for path in self.state.glob('browserbase*')], ['browserbase-key'])
         self.assertFalse((self.state / 'panel-extension').exists())
         (self.root / 'helper').unlink()
+
+        # The generic link may target about:blank. The dashboard can still open the panel's tab.
+        (self.root / 'no-panel-debug').touch()
+        fallback = self.run_awg('browserbase')
+        self.assertEqual(fallback.returncode, 0, fallback.stderr)
+        self.assertIn('Use the Browserbase dashboard to find the Control Panel tab.', fallback.stdout)
+        self.assertIn('Browserbase live view (keep this link private): https://live.example/blank', fallback.stdout)
+        self.assertNotIn('Open the Control Panel in Browserbase.', fallback.stdout)
 
         # A refusal is reported with Browserbase's reason, and the uploaded certificate is still removed.
         (self.root / 'refuse').touch()
