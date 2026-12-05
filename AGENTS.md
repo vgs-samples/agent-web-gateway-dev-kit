@@ -25,7 +25,7 @@ Help the developer set up and use the VGS Agent Web Gateway dev kit. `./awg` wra
 5. Only if the developer asks for a Browserbase browser, run `./awg browserbase` (or `./awg browserbase https://<the site to test>/`) instead of step 3. It starts a Browserbase cloud browser with the session as its external proxy and the Control Panel open in a tab, and runs until the browser closes.
    - It needs an API key from a project on Browserbase's Developer plan or higher. The first run asks for it and saves it privately; later runs need nothing. Never ask for the key in chat: if none is saved, the developer runs `./awg browserbase-login` in their own terminal. `BROWSERBASE_PROJECT_ID` is optional.
    - It sends the session's proxy credentials and the browser's traffic to Browserbase. Do not choose it on the developer's behalf, and never use it outside Sandbox.
-   - Give the developer the live view link and connect address it prints, and nobody else: each controls the browser. See [docs/browserbase.md](docs/browserbase.md).
+   - Give the private live view link to the developer only. The connect address contains the API key, so use the template printed by `./awg browserbase` when giving connection instructions. See [docs/browserbase.md](docs/browserbase.md).
 
 ## If a call is refused with 403
 
@@ -46,6 +46,7 @@ Do not work around a `403` by editing the kit, hand-writing `card.json` or `sand
 - Offline tests pass. Report skipped optional tests; do not call them end-to-end validation.
 - `./awg start` reports that the helper is running and opens the Control Panel.
 - `./awg kernel` prints a live view link, `Control Panel: full, connected to the helper on this machine through Kernel's SSH tunnel.` and `Control Panel: open in a tab of the Kernel browser.`
+- For `./awg browserbase`, the live view opens the Control Panel with an active Sandbox session. The read-only Stripe probe returns HTTP `401` with `vgs-request-id`, confirming routing without submitting a payment. See [Sandbox verification](docs/browserbase.md#verify-routing-and-the-control-panel).
 - The session appears in the panel, a route can be selected, and observed requests through VGS have a `vgs-request-id` response header. Verify actual routing and transformation separately.
 
 ## Rules

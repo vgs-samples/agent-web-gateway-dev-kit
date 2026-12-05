@@ -2,7 +2,7 @@
 
 `./awg start` opens CloakBrowser on your machine. `./awg browserbase` is an alternative for teams that run their agents on [Browserbase](https://www.browserbase.com): the browser runs in Browserbase's cloud and its traffic passes through your reveal session. No browser or Docker is needed locally; the kit uses `curl`, `jq` and `uv`.
 
-> Run against Browserbase's service: the browser started on the session's proxy with the session's certificate authority trusted, pages loaded through VGS with a `vgs-request-id`, and the Control Panel loaded, opened, and connected to the local helper through the relay, showing the tenant, the session and its stand-ins. Not yet exercised: `AWG_EGRESS`, creating a session or adding a card from the panel in a Browserbase browser, the payment example, and a submitted payment.
+In VGS Sandbox, the Browserbase Control Panel opened with an active reveal session and the Stripe routing probe returned a `vgs-request-id` through the session's proxy. We ran both checks without submitting a payment. Card reveal, checkout completion, `AWG_EGRESS`, and creating a session or adding a card from the panel remain unverified in Browserbase.
 
 ## What you need
 
@@ -32,12 +32,23 @@ The command:
 1. Creates or reuses a reveal session with the VGS test card, the same way `./awg start` does.
 2. Starts the Control Panel's helper on your machine and uploads the Control Panel extension to Browserbase. If Browserbase does not accept it, the command says so and continues without the panel.
 3. Uploads the session's certificate authority to Browserbase's [certificates](https://docs.browserbase.com/platform/browser/security/certificate-validation), so the browser trusts pages re-signed by VGS and nothing else new.
-4. Starts a Browserbase browser that uses the session as its [external proxy](https://docs.browserbase.com/platform/identity/proxies), trusts that certificate authority, and loads the panel.
+4. Starts a Browserbase browser that uses the session as its [external proxy](https://docs.browserbase.com/platform/identity/proxies), trusts that certificate authority, and loads the panel. A person completes any CAPTCHA in the browser.
 5. Opens the kit's relay so the panel in the cloud browser reaches the helper on your machine. The helper holds your service-account credentials, and they stay local. The kit keeps a connection to the browser's connect address open and the panel hands each helper request to the kit over it ([`tools/browser-use/helper-relay.py`](../tools/browser-use/helper-relay.py)). The relay only ever calls the helper's own address.
-6. Prints a live view link for the Control Panel's tab and one for the website's tab, since Browserbase's live view shows one tab per link, and the browser's connect address, along with Browserbase's session ID for its dashboard, session replay and support. Pass the connect address to Playwright's `connect_over_cdp`, Stagehand, or your own agent.
+6. Prints Browserbase's session ID and private live view links for the Control Panel and website tabs when available. If it prints a general live view link, use the session in the Browserbase dashboard to find the Control Panel tab. To connect Playwright, Stagehand, or your own agent, use the printed DevTools URL template with your own Browserbase API key.
 7. Releases the browser, removes the panel and the certificate, and stops the helper and relay, when you press Enter. Without a terminal, it runs until the browser closes after 30 minutes.
 
 Type the session's stand-ins into the payment form, as in any other session. Read them with `./awg session` output or the Control Panel.
+
+## Verify routing and the Control Panel
+
+With `api.stripe.com` approved in your VGS Sandbox, use Stripe's [list PaymentIntents endpoint](https://docs.stripe.com/api/payment_intents/list) as a read-only probe. The browser sends an unauthenticated `GET` and Stripe is expected to return HTTP `401`.
+
+```sh
+./awg browserbase 'https://api.stripe.com/v1/payment_intents'
+```
+
+1. Open the link under `Open the Control Panel in Browserbase. Keep this link private.` If the panel opens on **Create reveal session**, select **Back to sessions**. Check for the **Sandbox** badge, a session ID and expiration, and **Active in browser**. The Sandbox run also confirmed that **Agent Web Gateway Config** could read configuration through the local helper relay.
+2. In the Browserbase dashboard, open the session's [Network logs](https://docs.browserbase.com/platform/browser/observability/observability#network-logs). Select the `GET /v1/payment_intents` request to `api.stripe.com` and inspect its response headers. The Sandbox run returned HTTP `401` with `vgs-upstream-status-code: 401` and `vgs-request-id`. The [request ID confirms VGS routing](reference/developer-guide.md#using-the-pac-file-in-a-browser).
 
 ## Egress proxy
 
@@ -94,6 +105,7 @@ The session's proxy address, proxy username and password, and certificate author
 |---|---|
 | `BROWSERBASE_API_KEY is not set and no Browserbase API key is saved` | The command had no terminal to ask in. Run `./awg browserbase-login` in your own terminal once. |
 | `Browserbase answered HTTP 401` | Browserbase did not accept the key. Save a new one with `./awg browserbase-login`. |
+| `the saved session has no usable proxy details` or `the saved session has no certificate authority` | Run `./awg session` to create a fresh reveal session, then retry Browserbase. |
 | `Browserbase answered HTTP 402` or `403` | The project's plan lacks custom proxies or keep-alive browsers. |
 | `Browserbase did not store the session's certificate authority` | The certificate upload was refused; the line above it has Browserbase's reason. |
 | `Browserbase did not start the browser` | Browserbase checks the proxy when it creates the browser. The line above has its reason; the session may have expired, or Browserbase cannot reach the session's proxy host and port. |
