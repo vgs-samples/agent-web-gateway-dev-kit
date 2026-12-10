@@ -14,6 +14,7 @@ import base64
 import hashlib
 import json
 import os
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -33,6 +34,15 @@ def ca_pin(session_path):
     return base64.b64encode(hashlib.sha256(der).digest()).decode()
 
 
+def port_in_use(port):
+    """True when something already accepts connections on 127.0.0.1:port."""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("url", nargs="?", help="Page to open in a second tab")
@@ -40,6 +50,7 @@ def main():
     parser.add_argument("--extension", type=Path, default=DEFAULT_EXTENSION, help="Generated control panel extension folder")
     parser.add_argument("--profile", type=Path, default=DEFAULT_PROFILE, help="Browser profile folder (kept between runs)")
     parser.add_argument("--cdp-port", type=int, help="Also open Chrome DevTools on this local port, so an agent framework can drive the browser")
+    parser.add_argument("--cdp-quiet", action="store_true", help="The port is only for the kit's recorder: do not announce it as an agent address")
     args = parser.parse_args()
     os.umask(0o077)
     if args.cdp_port is not None and not 1024 <= args.cdp_port <= 65535:
@@ -53,6 +64,10 @@ def main():
         from cloakbrowser import launch_persistent_context
     except ImportError:
         sys.exit("CloakBrowser is not available. Run this through the kit launcher:  ./awg browser ...")
+
+    if args.cdp_port and port_in_use(args.cdp_port):
+        # Another browser already answers there; the recorder and MCP would attach to it, not to this one.
+        sys.exit(f"Port {args.cdp_port} is in use; close the other browser or set AWG_CDP_PORT to a free port.")
 
     browser_args = ["--disable-quic"]
     if args.cdp_port:
@@ -104,13 +119,15 @@ def main():
             try:
                 with urlopen(address + "/json/version", timeout=10):
                     pass
-                print(f"Chrome DevTools address for your agent: {address}\n"
-                      f"  Browser Use library:  Browser(cdp_url='{address}')\n"
-                      f"  Browser Harness:      BU_CDP_URL={address} browser-use …\n"
-                      "  Any program on this machine can drive the browser through that address while it is open.", flush=True)
             except OSError:
                 print(f"The browser did not open Chrome DevTools on port {args.cdp_port}. Another program may be using that port; "
                       "close it or set AWG_CDP_PORT to a free one, then run the command again.", flush=True)
+            else:
+                if not args.cdp_quiet:  # A port picked only for the kit's recorder is not an agent address.
+                    print(f"Chrome DevTools address for your agent: {address}\n"
+                          f"  Browser Use library:  Browser(cdp_url='{address}')\n"
+                          f"  Browser Harness:      BU_CDP_URL={address} browser-use …\n"
+                          "  Any program on this machine can drive the browser through that address while it is open.", flush=True)
         context.wait_for_event("close", timeout=0)
     except KeyboardInterrupt:
         pass

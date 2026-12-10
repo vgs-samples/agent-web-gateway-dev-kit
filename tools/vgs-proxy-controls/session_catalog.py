@@ -1,6 +1,7 @@
 """Environment-scoped session companion. Account credentials remain in this local process."""
 import argparse
 import hmac
+import inspect
 import json
 import os
 from pathlib import Path
@@ -235,9 +236,96 @@ class CatalogRegistry:
         return self.account(environment)
 
 
+class AdaptError(ValueError):
+    """A refusal or failure of the panel's adapt routes; the message is safe to show."""
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.status = status
+
+
+ADAPT_DEPLOY_OFF = ('Deployment from the panel is off: the kit was started with --no-adapt. Start it with ./awg start '
+                    '(or ./awg start --review to deploy only from this button).')
+ADAPT_TEXT = 300
+ADAPT_JOBS = 50  # Deploy jobs kept for status reads.
+
+
+def _text(value, limit=ADAPT_TEXT):
+    return value[:limit] if isinstance(value, str) else None
+
+
+def adapt_summary(result, environment, deploy_flag):
+    """Panel view of a profile and draft: no function source, bodies, inputs or stand-ins."""
+    profile = (result.get('profile') or {}).get('profile') or {}
+    bundle = (result.get('draft') or {}).get('bundle') or {}
+    operations = [o for o in bundle.get('operations') or [] if isinstance(o, dict)]
+    frames = [f for f in profile.get('frames') or [] if isinstance(f, dict)]
+    requests = [r for r in profile.get('cardRequests') or [] if isinstance(r, dict)]
+    drafted = result.get('draft') or {}
+    # The deploy gate: the workflow's `unfinished` list when it reports one (the same check deploy() makes),
+    # else the draft's own unresolved items.
+    gate = drafted['unfinished'] if isinstance(drafted.get('unfinished'), list) else bundle.get('unresolved') or []
+    unresolved = [_text(u.get('what') if isinstance(u, dict) else u) for u in gate]
+    unresolved = [u for u in unresolved if u]
+    adapter = next((o.get('name') for o in operations if o.get('step') == 'adapter'), None)
+    style = profile.get('style')
+    digest = drafted.get('bundleSha256')
+    reasons = []
+    if not deploy_flag: reasons.append(ADAPT_DEPLOY_OFF)
+    if environment not in ('sandbox', 'dev'): reasons.append('Adapters are deployed only to Sandbox from this panel.')
+    if unresolved: reasons.append('The draft has unresolved items; finish them with the assistant before deploying.')
+    if style == 'no-card-traffic' or not operations: reasons.append('There is nothing to deploy for this recording.')
+    return {
+        'captureId': result.get('captureId'), 'environment': environment,
+        'style': style, 'confidence': profile.get('confidence'),
+        'provider': _text((profile.get('provider') or {}).get('name'), 80),
+        'pageHost': _text((profile.get('page') or {}).get('host'), 253),
+        'cardFrames': [{'origin': _text(f.get('origin'), 300), 'crossOrigin': bool(f.get('crossOrigin')),
+                        'roles': sorted({c.get('role') for c in f.get('cardFields') or [] if isinstance(c, dict) and c.get('role')})}
+                       for f in frames][:20],
+        'cardRequests': [{'host': _text(r.get('host'), 253), 'method': _text(r.get('method'), 10),
+                          'pathPattern': _text(r.get('pathPattern'), 300), 'status': r.get('status') if isinstance(r.get('status'), int) else None,
+                          'refusal': _text(r.get('refusal'), 40),
+                          'fields': [{'role': f.get('role'), 'location': f.get('location'), 'path': _text(f.get('path'), 200),
+                                      'form': f.get('form')} for f in r.get('fields') or [] if isinstance(f, dict)][:20]}
+                         for r in requests][:20],
+        'plan': {
+            'destinations': [_text(o.get('host'), 253) for o in operations if o.get('step') == 'destination'][:50],
+            'functions': [{'file': _text(o.get('file'), 120), 'sha256': _text(o.get('sha256'), 64),
+                           'extensionPoint': _text(o.get('extension_point'), 40)} for o in operations if o.get('step') == 'function'][:20],
+            'adapter': _text(adapter, 80),
+            'bindings': [{'key': _text(o.get('key'), 120), 'when': {k: _text(v, 300) for k, v in (o.get('when') or {}).items()
+                                                                     if k in ('host', 'method', 'path')}}
+                         for o in operations if o.get('step') == 'binding'][:100]},
+        'session': {'adapter': _text(adapter, 80),
+                    'allowedHosts': [_text(h, 253) for h in (bundle.get('session') or {}).get('allowed_hosts') or []][:20]},
+        'unresolved': unresolved[:20],
+        'notes': [n for n in (_text(n, 400) for n in bundle.get('notes') or []) if n][:20],
+        'limits': [n for n in (_text(n, 400) for n in profile.get('limits') or []) if n][:20],
+        'evidence': [n for n in (_text(n, 400) for n in profile.get('evidence') or []) if n][:20],
+        'warnings': [n for n in (_text(n, 400) for n in drafted.get('warnings') or []) if n][:20],
+        # The digest of the draft as it would be deployed; the deploy request sends it back as `expected`.
+        'bundleSha256': digest if isinstance(digest, str) and re.fullmatch(r'[a-f0-9]{64}', digest) else None,
+        'edited': drafted.get('edited') is True,
+        'deployEnabled': not reasons, 'deployReason': reasons[0] if reasons else None,
+    }
+
+
+def deploy_summary(result):
+    """Panel view of a deployment: identifiers, readback and the next step only."""
+    result = result if isinstance(result, dict) else {}
+    keep = {key: result[key] for key in ('status', 'message', 'adapter', 'created', 'reused', 'readback', 'session',
+                                         'bindingsEnabled', 'unresolved', 'notes') if key in result}
+    # Rollback steps keep only where to act: the prior attributes of a binding carry its function inputs.
+    if isinstance(result.get('rollback'), list):
+        keep['rollback'] = [{key: row[key] for key in ('method', 'path', 'note') if key in row}
+                            for row in result['rollback'] if isinstance(row, dict)]
+    return json.loads(json.dumps(keep, default=str))
+
+
 class CatalogServer:
     def __init__(self, session_path, catalog=None, profiles=None, file_picker=None, recording=None,
-                 recording_browser_url=None, captures_directory=None, repair_policy=None):
+                 recording_browser_url=None, captures_directory=None, repair_policy=None,
+                 adapter_deploy=False, auto_adapt=False, auto_record_url=None, adapt_workflow=None, auto_follow=False):
         initial = catalog or Catalog(session_path)
         if profiles is None:
             settings = KIT / ".proxy-controls.json"
@@ -276,6 +364,29 @@ class CatalogServer:
                         if not 0 < length <= 4096 or self.headers.get('Content-Type') != 'application/json':
                             raise GatewayViewError('Invalid gateway selection.')
                         data = read_configuration(registry, environment, json.loads(self.rfile.read(length)))
+                    elif route in ('/recording/adapt', '/recording/adapt/deploy') and write:
+                        length = int(self.headers.get('Content-Length', '0'))
+                        if not 0 < length <= 4096 or self.headers.get('Content-Type') != 'application/json':
+                            raise AdaptError('Invalid adapt request.')
+                        options = json.loads(self.rfile.read(length))
+                        data = (owner.adapt_deploy if route.endswith('/deploy') else owner.adapt_recording)(environment, options)
+                    elif not write and (match := re.fullmatch(r'/recording/adapt/deploy/([a-f0-9-]{36})', route)):
+                        data = owner.adapt_status(environment, match[1])
+                    elif route in ('/recording/follow', '/recording/follow/pause') and write:
+                        length = int(self.headers.get('Content-Length', '0'))
+                        if not 0 < length <= 1024 or self.headers.get('Content-Type') != 'application/json':
+                            raise RecordingError('Invalid follow request.')
+                        options = json.loads(self.rfile.read(length))
+                        if not isinstance(options, dict):
+                            raise RecordingError('Invalid follow request.')
+                        if route.endswith('/pause'):
+                            if set(options) != {'paused'}: raise RecordingError('Invalid pause request.')
+                            data = owner.recording.pause(options['paused'])
+                        else:
+                            if set(options) - {'sessionId'}: raise RecordingError('Invalid follow request.')
+                            sid = options.get('sessionId')
+                            data = owner.recording.follow({'sessionId': sid, 'environment': environment,
+                                                           'card': owner.card_session(environment, sid)})
                     elif route == '/recording' and not write:
                         data = owner.recording.status()
                     elif route == '/recording/tabs' and not write:
@@ -351,6 +462,8 @@ class CatalogServer:
                     status, data = 400, {'certificateError': str(error)}
                 except GatewayViewError as error:
                     status, data = 400, {'gatewayError': str(error)}
+                except AdaptError as error:
+                    status, data = error.status, {'adaptError': str(error)}
                 except RecordingError as error:
                     status, data = 400, {'recordingError': str(error)}
                 except EgressProfileError as error:
@@ -374,18 +487,180 @@ class CatalogServer:
         from capture_repair import CaptureRepair
         captures_directory = captures_directory or Path(getattr(initial, 'sessions_directory', KIT / '.state-dev/sessions')).parent / 'test-captures'
         self.repair = CaptureRepair(registry, captures_directory, repair_policy)
+        # Adapter drafting for the Recording view. The workflow never decides whether this surface may write:
+        # deployment needs --adapter-deploy, and automatic adaptation needs --auto-adapt.
+        self.adapter_deploy, self.auto_adapt = bool(adapter_deploy), bool(auto_adapt)
+        self.auto_follow = self.auto_adapt and bool(auto_follow)  # Follow mode needs automatic adaptation.
+        self.adapt_workflows, self.adapt_jobs, self.adapt_lock = {}, {}, threading.Lock()
+        if adapt_workflow is None:
+            def adapt_workflow(environment):
+                from adapter_deploy import AdapterWorkflow
+                return AdapterWorkflow(registry, environment, captures_directory)
+        self.adapt_factory = adapt_workflow
+        try:
+            self.adapt = self.workflow(registry.default)
+        except Exception:
+            self.adapt = None  # The helper still starts; the adapt routes report that drafting is unavailable.
         self.recording = recording or TestRecording(recording_browser_url,
             captures_directory, profile=getattr(initial.operations, 'capture_profile', None),
-            repair=self.repair.automatic if repair_policy else None)
+            repair=self.repair.automatic if repair_policy else None,
+            adapt=self.automatic_adapt if auto_adapt else None, adapt_cancel=self.cancel_adapt if auto_adapt else None,
+            auto_start=auto_record_url, auto_follow=self.auto_follow)
         self.server.daemon_threads = True
         self.config = {'url': f'http://127.0.0.1:{self.server.server_port}', 'token': token, 'environments': True, 'environment': registry.default}
+        if self.auto_adapt:
+            # The extension's worker drives automatic adaptation itself, without the panel in front.
+            self.config['autoAdapt'] = True
+        if self.auto_follow:
+            # ...and keeps a follow recording running across every tab for the session the panel has selected.
+            self.config['autoFollow'] = True
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
+
+    def card_session(self, environment, sid):
+        """Whether the saved session holds a card-number stand-in (formats only; values are never read out)."""
+        if not isinstance(sid, str) or not re.fullmatch(r'RS[A-Za-z0-9]+', sid):
+            return False
+        try:
+            catalog = self.registry.get(environment)
+            attributes = json.loads(Path(catalog.saved(sid)).read_text())['data']['attributes']
+        except Exception:
+            return False
+        return any(isinstance(row, dict) and row.get('format') == 'card_number'
+                   for key in ('session_aliases', 'tokens') for row in attributes.get(key) or [])
+
+    def workflow(self, environment):
+        with self.adapt_lock:
+            if environment not in self.adapt_workflows:
+                self.adapt_workflows[environment] = self.adapt_factory(environment)
+            return self.adapt_workflows[environment]
+
+    def automatic_adapt(self, capture_id, log=None, environment=None, cancel=None):
+        """The recorder's adapt callable: the workflow's automatic path in the recording's environment.
+        `cancel` (a threading.Event for this one call) is passed when the workflow's automatic() accepts it."""
+        workflow = self.workflow(environment if environment in ENVIRONMENTS else self.registry.default)
+        extra = {}
+        if cancel is not None:
+            try:
+                if 'cancel' in inspect.signature(workflow.automatic).parameters: extra['cancel'] = cancel
+            except (TypeError, ValueError):
+                pass
+        return workflow.automatic(capture_id, log=log, **extra)
+
+    @staticmethod
+    def adapt_options(options, allowed):
+        if not isinstance(options, dict) or set(options) - allowed or 'captureId' not in options:
+            raise AdaptError('Save a recording, then adapt it.')
+        if not isinstance(options['captureId'], str) or not re.fullmatch(r'CAP[a-f0-9]{32}', options['captureId']):
+            raise AdaptError('Save a recording, then adapt it.')
+        return options
+
+    def adapt_call(self, environment, method, *args, **kwargs):
+        try:
+            workflow = self.workflow(environment)
+        except Exception:
+            raise AdaptError('Adapter drafting is unavailable in this helper. Update the kit and restart it.', 503) from None
+        try:
+            return getattr(workflow, method)(*args, **kwargs)
+        except AdaptError:
+            raise
+        except ValueError as error:
+            raise AdaptError(str(error)[:400] or 'The recording could not be adapted.') from None
+        except Exception:
+            raise AdaptError('The recording could not be adapted. Check the local helper and the saved recording.', 503) from None
+
+    def adapt_recording(self, environment, options):
+        options = self.adapt_options(options, {'captureId', 'name'})
+        name = options.get('name')
+        if name is not None and (not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 ._-]{0,62}', name)):
+            raise AdaptError('Adapter name: 1-63 letters, digits, spaces, dots, dashes or underscores.')
+        profile = self.adapt_call(environment, 'profile', options['captureId'])
+        draft = self.adapt_call(environment, 'draft', options['captureId'], name=name)
+        return adapt_summary({'captureId': options['captureId'], 'profile': profile, 'draft': draft},
+                             environment, self.adapter_deploy)
+
+    def adapt_deploy(self, environment, options):
+        if not self.adapter_deploy:
+            raise AdaptError(ADAPT_DEPLOY_OFF, 403)
+        if environment not in ('sandbox', 'dev'):
+            raise AdaptError('Adapters are deployed only to Sandbox from this panel.', 403)
+        options = self.adapt_options(options, {'captureId', 'enable', 'requestId', 'expected'})
+        rid, expected = options.get('requestId'), options.get('expected')
+        if (not isinstance(rid, str) or not re.fullmatch(r'[a-f0-9-]{36}', rid) or not isinstance(options.get('enable', False), bool)
+                or (expected is not None and (not isinstance(expected, str) or not re.fullmatch(r'[a-f0-9]{64}', expected)))):
+            raise AdaptError('Refresh the panel before deploying.')
+        # Deploy exactly the draft the panel showed: deploy() refuses when the digest changed. Older workflows
+        # without the parameter deploy without the check.
+        pin = {}
+        if expected is not None:
+            try:
+                if 'expected' in inspect.signature(self.workflow(environment).deploy).parameters:
+                    pin = {'expected': expected}
+            except (TypeError, ValueError):
+                pass
+            except Exception:
+                raise AdaptError('Adapter drafting is unavailable in this helper. Update the kit and restart it.', 503) from None
+        with self.adapt_lock:
+            if rid in self.adapt_jobs:
+                prior = self.adapt_jobs[rid]
+                if prior['captureId'] != options['captureId'] or prior['environment'] != environment:
+                    raise AdaptError('This request ID belongs to another deployment. Refresh the panel.', 409)
+                return json.loads(json.dumps(prior))
+            if any(job['captureId'] == options['captureId'] and job['status'] == 'running' for job in self.adapt_jobs.values()):
+                raise AdaptError('A deployment for this recording is already running.', 409)
+            # Bounded: drop the oldest finished jobs first; running jobs are never dropped.
+            finished = [key for key, job in self.adapt_jobs.items() if job['status'] != 'running']
+            while len(self.adapt_jobs) >= ADAPT_JOBS and finished:
+                self.adapt_jobs.pop(finished.pop(0))
+            job = {'requestId': rid, 'captureId': options['captureId'], 'environment': environment, 'status': 'running'}
+            self.adapt_jobs[rid] = job
+            view = json.loads(json.dumps(job))
+
+        def run():
+            try:
+                summary = deploy_summary(self.adapt_call(environment, 'deploy', options['captureId'],
+                                                         enable=options.get('enable', False), **pin))
+                if summary.get('status') == 'deployed':
+                    result = {'status': 'deployed', 'result': summary}
+                else:
+                    # Stopped or unconfirmed: report what was created so the developer can inspect it; never retry.
+                    result = {'status': 'failed', 'result': summary, 'error': _text(summary.get('message'), 400)
+                              or 'The deployment did not finish. Check Agent Web Gateway Config before deploying again.'}
+            except AdaptError as error:
+                result = {'status': 'failed', 'error': str(error)}
+            with self.adapt_lock:
+                job.update(result)
+        # A daemon thread: helper shutdown never waits on a deployment (the workflow's cancel stops it between steps).
+        threading.Thread(target=run, daemon=True, name='awg-adapter-deploy').start()
+        return view
+
+    def adapt_status(self, environment, rid):
+        with self.adapt_lock:  # The worker updates the job under the same lock.
+            job = self.adapt_jobs.get(rid)
+            if not job or job['environment'] != environment:
+                raise AdaptError('Unknown deployment. Refresh the panel.', 404)
+            return json.loads(json.dumps(job))
+
+    def cancel_adapt(self):
+        """Ask every workflow to stop a running adaptation between steps (helper shutdown)."""
+        with self.adapt_lock:
+            workflows = list(self.adapt_workflows.values())
+        for workflow in workflows:
+            cancel = getattr(workflow, 'cancel', None)  # AdapterWorkflow.cancel(), when the workflow has it.
+            if callable(cancel):
+                try:
+                    cancel()
+                except Exception:
+                    pass
 
     def close(self):
         self.server.shutdown()
         self.server.server_close()
         self.thread.join()
+        with self.adapt_lock:
+            deploying = any(job['status'] == 'running' for job in self.adapt_jobs.values())
+        if deploying:
+            self.cancel_adapt()  # A panel deployment stops between steps; its daemon thread never blocks exit.
         self.file_picker.close()
         self.recording.close()
 
@@ -402,10 +677,13 @@ def main():
     parser.add_argument('--recording-browser-url')
     parser.add_argument('--captures-directory', type=Path)
     parser.add_argument('--repair-policy', type=Path, help='Private local DEV automatic-repair policy')
+    parser.add_argument('--adapter-deploy', action='store_true', help='Allow the panel to deploy drafted adapters to Sandbox')
+    parser.add_argument('--auto-adapt', action='store_true', help='Adapt recordings automatically when card traffic appears')
     args = parser.parse_args()
     os.umask(0o077)
     server = CatalogServer(args.session, Catalog(args.session, egress_file=args.egress_profile, tokenizer_socket=args.tokenizer_socket, capture_profile=args.capture_profile, slot_file=args.slot_file),
-                           recording_browser_url=args.recording_browser_url, captures_directory=args.captures_directory, repair_policy=args.repair_policy)
+                           recording_browser_url=args.recording_browser_url, captures_directory=args.captures_directory, repair_policy=args.repair_policy,
+                           adapter_deploy=args.adapter_deploy, auto_adapt=args.auto_adapt)
     args.output.write_text(json.dumps(server.config))
     args.output.chmod(0o600)
     print('Local session catalog ready', flush=True)

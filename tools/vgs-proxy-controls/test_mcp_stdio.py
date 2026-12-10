@@ -69,7 +69,20 @@ class McpProtocolTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(initialized.server_info.name, 'Agent Web Gateway Testing')
                     listing = await session.list_tools()
                     names = {tool.name for tool in listing.tools}
-                    self.assertTrue({'browser_select_tab', 'capture_start', 'capture_entry', 'gateway_write', 'diagnose_capture', 'repair_capture'} <= names)
+                    self.assertTrue({'browser_select_tab', 'capture_start', 'capture_entry', 'gateway_write', 'diagnose_capture', 'repair_capture',
+                                     'checkout_frames', 'checkout_profile', 'adapter_draft', 'adapter_deploy', 'adapter_auto'} <= names)
+                    tools = {tool.name: tool for tool in listing.tools}
+                    self.assertTrue(tools['checkout_profile'].annotations.read_only_hint)
+                    self.assertTrue(tools['adapter_deploy'].annotations.destructive_hint)
+                    self.assertTrue(tools['adapter_auto'].annotations.destructive_hint)
+                    self.assertIn('Sandbox', tools['adapter_auto'].description)
+                    self.assertIn('Sandbox', tools['adapter_deploy'].description)
+                    self.assertIn('--mcp-write', tools['adapter_deploy'].description)
+                    self.assertEqual(initialized.server_info.version, '1.10.0')
+                    # Gateway tools reach only the helper; with none listening they fail without a traceback.
+                    result = await session.call_tool('checkout_profile', {'tenant_id': 'tntFixture', 'capture_id': cid})
+                    self.assertTrue(result.is_error)
+                    self.assertIn('Local helper unavailable', result.content[0].text)
                     result = await session.call_tool('gateway_schema', {'resource': 'functions'})
                     self.assertFalse(result.is_error)
                     schema = json.loads(result.content[0].text)

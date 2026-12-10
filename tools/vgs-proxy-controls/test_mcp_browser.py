@@ -44,8 +44,14 @@ class Fixture(BaseHTTPRequestHandler):
               document.title='Finished';
             })();</script></body></html>''', 'text/html')
         elif self.path == '/oversize': self.reply(b'x' * 2048)
-        elif self.path == '/frame': self.reply(b'<html>frame fixture</html>', 'text/html')
+        elif self.path == '/frame': self.reply(b'''<html>frame fixture
+            <input name="cardnumber" autocomplete="cc-number" data-fieldtype="number" value="4111111111111111">
+            <script>fetch('/frame-post', {method:'POST', body:'frame=1'}).then(r => r.text());</script></html>''', 'text/html')
         else: self.reply(b'<html><title>Fixture</title>local fixture</html>', 'text/html')
+
+
+def echo_entry(entries):
+    return next(e for e in entries if e['request']['url'].endswith('/echo'))
 
 
 async def run(browser_path=None):
@@ -96,6 +102,20 @@ async def run(browser_path=None):
                             entries = (await call('capture_read', capture_id=stopped['captureId'], include_bodies=True, limit=100))['entries']
                             assert not any('/not-selected' in e['request']['url'] for e in entries)
                             assert any('/frame' in e['request']['url'] for e in entries)
+                            # Frame attribution: the iframe's own request names it; page requests name the main frame.
+                            framed = next(e for e in entries if e['request']['url'].endswith('/frame-post'))
+                            assert framed['_frameUrl'] == origin + '/frame' and framed['_frameIsMain'] is False
+                            assert framed['_frameParentUrl'] == origin + '/exercise'
+                            assert echo_entry(entries)['_frameIsMain'] is True
+                            assert stopped['frameCount'] >= 2 and 'frames' not in stopped
+                            saved = json.loads(Path(stopped['path']).read_text())['log']['_capture']['frames']
+                            child = next(f for f in saved if f['url'] == origin + '/frame')
+                            assert child['origin'] == origin and child['crossOrigin'] is False and 'error' not in child
+                            assert child['parentUrl'] == origin + '/exercise'
+                            assert len({f['url'] for f in saved}) == len(saved), 'one row per frame URL (cumulative union)'
+                            assert child['inputs'] == [{'tag': 'input', 'name': 'cardnumber', 'autocomplete': 'cc-number',
+                                                        'data': {'data-fieldtype': 'number'}}]
+                            assert '4111111111111111' not in json.dumps(saved)  # attributes only, never values
                             echo = next(e for e in entries if e['request']['url'].endswith('/echo'))
                             headers = {h['name'].lower(): h['value'] for h in echo['request']['headers']}
                             assert headers['authorization'] == 'Bearer synthetic-capture-fixture'

@@ -13,7 +13,18 @@ receives the tool results it reads, according to that client's configuration.
 
 ## 1. Start the helper with MCP enabled
 
-Use the same private working folder and account/session prerequisites as the
+**With the dev kit:** `./awg adapt` (or `./awg adapt https://<the site to test>/`) does
+all of steps 1 and 2 for you. It is `./awg start` (which in Sandbox already adapts
+checkouts automatically) plus the MCP packages installed by `uv` and the helper
+started with `--enable-mcp`, on the recorder's Chrome DevTools port (`AWG_CDP_PORT`,
+or a free port picked for the run and printed at launch). It prints the path of the
+generated `mcp-client.json`, kept in the kit's private folder. The MCP adapter tools
+follow the same switches as the panel; it does not pass `--mcp-write`, so
+`gateway_write` stays read-only. See [section 6](#6-adapt-to-an-unknown-checkout-frame)
+for the automatic and review modes. `./awg start` never enables MCP or generic gateway
+writes. Then continue with [step 3](#3-connect-claude), using that `mcp-client.json`.
+
+Without the dev kit, use the same private working folder and account/session prerequisites as the
 [installation guide](control-panel.md#install). Python 3.10+ is required. On macOS/Linux:
 
 ```bash
@@ -160,6 +171,14 @@ rejected. Selecting another environment in the panel does not retarget MCP.
 | `gateway_schema` | Read supported attributes and the official OpenAPI spec URL |
 | `gateway_read` | Inspect functions, adapters, destinations, bindings, invocations and registry |
 | `gateway_write` | Create/update supported resources, create adapter versions, or dry-run a route function |
+| `checkout_frames` | List the selected tab's frames and their origins, to spot a payment provider's card frame. During a running capture it returns every frame seen so far; rows no longer in the page are marked `present: false` |
+| `checkout_profile` | Profile a finished capture: frames, card requests, client-side encryption and the adapter style it needs |
+| `adapter_draft` | Draft an adapter from that profile into a private local folder for review and local tests |
+| `adapter_deploy` | Deploy the drafted adapter to the Sandbox tenant and read it back (needs `--adapter-deploy`, set by `./awg adapt`, or `--mcp-write`) |
+| `adapter_auto` | Profile, draft, deploy with bindings enabled and create a fresh session in one call (Sandbox; needs `--auto-adapt`, set by `./awg adapt` without `--review`, or `--mcp-write`) |
+
+See [Adapt to an unknown checkout frame](#6-adapt-to-an-unknown-checkout-frame) for
+the last five.
 
 By default gateway access is read-only. To enable explicit authoring calls, restart
 the helper with both `--enable-mcp --mcp-write`. The account needs
@@ -189,6 +208,149 @@ for nested fields, request formats, and current endpoint definitions. The spec i
 maintained in the VGS documentation; this kit does not bundle a copy. Automated
 tests use fake gateway responses; they do not establish real-tenant or merchant
 checkout validation.
+
+## 6. Adapt to an unknown checkout frame
+
+When a checkout's card form comes from a payment provider that has no adapter
+yet, the kit builds and deploys one from a recording of that checkout. In Sandbox
+this is part of `./awg start`: no separate command is needed. Running `./awg start`
+in Sandbox is your authorization for automatic Sandbox adapter deployment from what
+you do in that browser. `./awg start --no-adapt` (or `AWG_ADAPT=off`) is the plain
+start: no recorder, no DevTools port, nothing deployed. `./awg start --review` keeps
+the recorder and deploys only with the panel's Deploy button. `./awg adapt` is the same
+start plus this MCP companion, for an assistant to finish what automatic adaptation
+cannot. Sessions created with `--text` have no card and are never adapted.
+
+The recorder watches the browser through a local Chrome DevTools port: `AWG_CDP_PORT`
+when you set it, otherwise a free port picked for the run. Plain `./awg start` does not
+announce that port as an address for agents, but any program on this machine could
+reach it while the browser is open.
+
+**Automatic mode (the default).** No link is needed: the address after
+`./awg start` is optional and only opens the first tab. While it runs, the kit
+watches every tab, popup and navigation of its browser. Browse to any
+checkout with the session selected and type the session's stand-ins into the card
+form. Each checkout whose recording shows card traffic is adapted on its own
+evidence: the kit profiles it, drafts an adapter, deploys it to the Sandbox tenant
+with its bindings enabled, and creates a fresh session with that adapter and the
+checkout's hosts, without asking. Recordings without card traffic are discarded and
+never written to disk, after about ten minutes or once they grow large; evidence
+loaded before that, such as a page that delivers an encryption key, is then not in
+the next recording. This only weakens the hand-off for checkouts that need a
+hand-written function (`needs-function`); recording that checkout again from the
+card page restores it. Pause and resume watching in the panel: Pause also stops a
+check that is already running, and nothing is deployed after it. The kit does nothing
+in the browser itself: reload the checkout through the new session and enter the
+card again (the new session has new stand-ins). An assistant gets the same loop for
+a finished capture with `adapter_auto`.
+
+A session runs one adapter, so the fresh session created for the latest checkout
+carries that checkout's adapter. Adapters deployed for earlier checkouts stay in the
+tenant for later sessions.
+
+**An adapter that already exists is used.** Before drafting anything, the kit reads
+the tenant's adapters and their enabled bindings. If one adapter's bindings cover every
+card request of the checkout (host, method and path), nothing is deployed: when the
+recording's session already runs that adapter the result is `unchanged` ("This checkout
+already has an adapter"), otherwise a fresh session is created with it and the result is
+`adapted` with `adapter.existing: true`. More than one covering adapter is
+`needs-review`.
+
+**Did it work?** When you record again on a session the kit adapted, the result
+carries `sessionCounts` (`reveals`, `refusals`) read from the session
+(`GET /reveal-sessions/{id}`): "VGS revealed the card on N request(s)", or that it has
+not yet, since new bindings can take up to two minutes to reach the proxy. This is
+read-only and missing when VGS does not report it.
+
+**Honest limits.** The first attempt at an unknown checkout is how its frame is
+learned, so that attempt fails at the merchant. The retry runs on a fresh session with
+new stand-ins, because a running session cannot take a new adapter or host: reload the
+checkout through it and enter the card again. Frames that encrypt the card in the
+browser still need a hand-written function (`needs-function`).
+
+**Outside the dev kit.** A customer's production agent does not run this kit, so
+automatic recognition there would have to live in the gateway itself. The profile and
+draft logic here (`checkout_profile.py`, `adapter_draft.py`, `adapter_match.py`) is the
+reference for that.
+
+**Review mode (`./awg start --review`, or `./awg adapt --review`).** Only recordings you start in the panel
+are recorded, and they are only drafted. Deploy a
+draft with the **Deploy** button in the panel's Recording view (see the
+[Control Panel guide](control-panel.md)) or with `adapter_deploy`. An assistant
+works step by step:
+
+1. Open the checkout and call `checkout_frames` to see which frame holds the card
+   form. Call `capture_start` with `session_id` set to the active session, so the
+   capture knows which stand-ins to look for.
+2. Type the session's stand-ins into the card form and continue until the card is
+   sent. Do not submit an order unless the developer approves it. Then `capture_stop`.
+3. `checkout_profile` finds the card requests by the stand-ins, notes the frames and
+   any client-side encryption, and names the style the checkout needs:
+   `default-swap`, `reveal`, `encrypt-capture` or `no-card-traffic`.
+4. `adapter_draft` writes the Larky sources, the deployment steps, fixtures and the
+   session's allowed hosts to a private folder (`adapters/<capture ID>/` next to the
+   recordings). The assistant edits the sources there and tests them with local
+   Larky before deploying.
+5. `adapter_deploy` deploys the draft as it is on disk: destinations, functions,
+   the adapter (a new version if one with that name exists) and bindings. It reuses
+   matching destinations and functions, stops at a blocking destination,
+   dry-runs each function on a passthrough fixture first, and reads everything
+   back. Bindings start disabled unless `enable` is true.
+6. Create a **fresh session** with the returned adapter and allowed hosts. A running
+   session keeps the adapter and hosts it was created with.
+
+Automatic mode stops, with nothing enabled, at a blocking destination, an
+overlapping binding (`destination_overlap`), a failed dry run or an unconfirmed
+write. The same evidence is never deployed twice and never gets a second session.
+While a recording is still in progress it may report `waiting`, for example when
+the card number has been sent but the security code not yet; the next request or
+the finished recording decides. Results are `adapted` (select the new session in the
+panel if it is listed as available), `deployed-no-session` (the adapter is live; the
+message names the adapter and hosts to create the session with, and a repeat retries
+only the session), `waiting`, `needs-function`, `needs-review`, `no-card-traffic`,
+`unchanged`, `deploy-stopped` (a deployment began and stopped; it is not retried),
+`unconfirmed` or `failed` (stopped before any gateway call). A deployed adapter is not
+yet gateway verification or merchant acceptance.
+
+Automatic mode deploys only when every card request went to one host that is not a
+known replay, analytics or error-tracking host; each was sent by the frame with the
+card fields, a frame of the same origin, or a page that contains that card frame;
+no encrypted-looking field was sent next to the stand-ins; and the profile's
+confidence is not low. Otherwise it reports
+`needs-review` with the reason and deploys nothing; the draft can still be reviewed
+and deployed from the panel or with `adapter_deploy`, which show the same reasons
+as warnings.
+
+Every deployment, automatic or not, creates bindings disabled, reads everything back,
+and only then enables them; if an enable fails, the bindings this run enabled are
+turned off again (`reverted`, or `stillEnabled` when that could not be confirmed). An
+adapter with the drafted name that this tool did not create is never changed: a manual
+deploy stops with `needs-review`, and automatic mode drafts once more under a distinct
+name. A draft with local edits is never overwritten (`edited`), and `adapter_deploy`
+accepts the `bundle_sha256` from `adapter_draft` so that a draft changed after review
+is refused. A write recorded as unconfirmed is never sent again automatically; after
+checking the tenant, `retry_unconfirmed` allows it.
+
+Only the card request hosts in the profile need to go through VGS, and the drafted
+session's allowed hosts are exactly those, often a tokenize call on a separate
+payments host. Use the session's PAC route so the rest of the merchant site loads
+directly or through the egress proxy; see [browser proxying](browser-proxying.md)
+and [the PAC file](reference/developer-guide.md#using-the-pac-file-in-a-browser).
+Existing destinations are reused and never changed. If only a wildcard destination
+covers a card host and VGS then rejects the binding, the deployment stops and says
+an exact destination may be required; whether bindings accept such a host is unverified.
+
+What is automatic: host-only checkouts (`default-swap`, which needs only
+destinations and session hosts) and `reveal` checkouts (a generic reveal function
+with one binding per card request) are drafted ready to test. Client-side
+encryption is not: the draft lists the evidence (key sources, encrypted fields,
+card frames) and where to start, and the encrypt function must be written and
+tested for that provider; automatic mode reports `needs-function` and deploys
+nothing. A draft with `unresolved` items cannot be deployed. Deployment works only in Sandbox, never submits or retries a payment, and
+returns a rollback list in the order bindings, adapter, functions. Re-running it
+replays its journal; if it reports `unconfirmed`, inspect the tenant before
+anything else. The coding-agent workflow is in the
+[agentic adapter guide](../skills/vgs-checkout-adapter/references/agentic-adapter.md).
 
 ## Verify locally
 

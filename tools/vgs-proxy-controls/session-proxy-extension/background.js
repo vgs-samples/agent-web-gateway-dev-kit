@@ -163,13 +163,13 @@ async function companion(path, body, selected = environment) {
     const response = await helperFetch(CATALOG.url + (CATALOG.environments ? "/environments/" + selected : "") + path, {
         method: body ? "POST" : "GET", body: body ? JSON.stringify(body) : undefined,
         headers: {Authorization: "Bearer " + CATALOG.token, ...(body ? {"Content-Type": "application/json"} : {})}, cache: "no-store",
-        credentials: "omit", redirect: "error", signal: AbortSignal.timeout(path === "/credentials" ? 90000 : 25000)
+        credentials: "omit", redirect: "error", signal: AbortSignal.timeout(path === "/credentials" || path === "/recording/adapt" ? 90000 : 25000)
     });
     if (!response.ok) {
         const error = new Error("Session catalog unavailable."); error.status = response.status;
         if (path === "/credentials" || path.startsWith("/credentials/picker")) { const body = await response.json().catch(() => ({})); if (typeof body.accountError === "string" && body.accountError.length < 300) error.accountError = body.accountError; }
         if (path === "/egress-profiles") { const body = await response.json().catch(() => ({})); if (typeof body.egressError === "string" && body.egressError.length < 300) error.egressError = body.egressError; }
-        if (path.startsWith("/recording")) { const body = await response.json().catch(() => ({})); if (typeof body.recordingError === "string" && body.recordingError.length < 400) error.recordingError = body.recordingError; }
+        if (path.startsWith("/recording")) { const body = await response.json().catch(() => ({})); if (typeof body.recordingError === "string" && body.recordingError.length < 400) error.recordingError = body.recordingError; if (typeof body.adaptError === "string" && body.adaptError.length <= 400) error.adaptError = body.adaptError; }
         if (path === "/gateway/read") { const body = await response.json().catch(() => ({})); if (typeof body.gatewayError === "string" && body.gatewayError.length < 400) error.gatewayError = body.gatewayError; }
         if (path.endsWith("/ca")) { const body = await response.json().catch(() => ({})); if (typeof body.certificateError === "string" && body.certificateError.length < 400) error.certificateError = body.certificateError; }
         throw error;
@@ -315,11 +315,108 @@ async function changeEnvironment(selected) {
     account = null; sessionList = []; checkedAt = null; catalogError = null;
     await chrome.storage.local.set({selectedEnvironment: environment});
 }
+// Automatic adaptation (helper started with --auto-adapt). The panel attaches the recorder to the launch tab once,
+// without reloading it, and selects the fresh session an automatic adaptation created. It never reloads a page,
+// submits a form or retries a request.
+let autoStartTried = 0;
+let adaptSelection = null;
+const recordingEnvironment = () => environments.includes(recording?.environment) ? recording.environment : current.environment;
+function sameAddress(a, b, originOnly = false) {
+    try {
+        const x = new URL(a), y = new URL(b);
+        return x.origin === y.origin && (originOnly || x.pathname === y.pathname);
+    } catch (_) { return false; }
+}
+async function followRecording() {
+    // Looks for the launch tab on up to 30 status checks (the tab may still be loading), then attaches once.
+    if (recording?.autoAdapt && recording.autoStart?.url && recording.state === "idle" && autoStartTried < 30
+            && (await getState()).mode !== "unavailable" && Date.parse(current.expiresAt) > Date.now()) {
+        autoStartTried++;
+        const tabs = (await companion("/recording/tabs")).tabs || [];
+        // Same origin and path, else the only tab on that origin. Several candidates: attach to none.
+        const sameOrigin = tabs.filter(t => sameAddress(t.url, recording.autoStart.url, true));
+        const tab = tabs.find(t => sameAddress(t.url, recording.autoStart.url)) || (sameOrigin.length === 1 ? sameOrigin[0] : null);
+        if (tab) {
+            autoStartTried = 30;
+            recording = await companion("/recording/start", {requestId: crypto.randomUUID(), tabId: tab.tabId, sessionId: current.sessionId}, current.environment);
+        }
+    }
+    // The current capture's result, or in follow mode the last final result of an earlier capture (rolled over).
+    const result = recording?.adapt?.status === "adapted" ? {...recording.adapt, captureId: recording.captureId} : recording?.lastAdapt;
+    const resultCapture = result?.captureId;
+    const sid = result?.session?.id;
+    if (result?.status === "adapted" && typeof resultCapture === "string" && typeof sid === "string" && /^RS[A-Za-z0-9]+$/.test(sid)) {
+        const key = resultCapture + ":" + sid;
+        if (adaptSelection?.key !== key) {
+            // Remembered across worker restarts: a result is selected at most once, and never overrides a session
+            // the developer chose afterwards.
+            const store = chrome.storage.session || chrome.storage.local;
+            const stored = (await store.get("adaptSelected"))?.adaptSelected;
+            const handled = Array.isArray(stored) ? stored.filter(v => typeof v === "string") : [];
+            if (handled.includes(key)) {
+                adaptSelection = {key, captureId: resultCapture, sessionId: sid,
+                    status: current.sessionId === sid ? "selected" : "handled"};
+            } else {
+                await store.set({adaptSelected: [...handled, key].slice(-20)});
+                // While watching is paused nothing is selected for the developer, now or after resuming: a result
+                // that completed anyway is shown with the manual "select session" hint.
+                adaptSelection = {key, captureId: resultCapture, sessionId: sid,
+                    status: recording?.followMode?.paused ? "handled" : "selecting"};
+            }
+        }
+        if (adaptSelection.status === "selecting") {
+            try {
+                if (recordingEnvironment() !== environment) throw new Error("Environment changed.");
+                await refreshSessions();
+                await selectSession(sid);
+                adaptSelection.status = "selected";
+            } catch (_) {
+                adaptSelection.status = "failed";
+            }
+        }
+    }
+    if (recording && adaptSelection && [recording.captureId, recording.lastAdapt?.captureId].includes(adaptSelection.captureId))
+        recording = {...recording, adaptSelection: {sessionId: adaptSelection.sessionId, status: adaptSelection.status}};
+}
+
+// With automatic adaptation on, this worker drives it: the panel can stay in the background or closed. A short
+// timer runs while the worker is awake; an alarm wakes a suspended worker. Each tick reads the helper's recording
+// status and runs followRecording(), serialized with panel messages. Never reloads, submits or retries anything.
+const AUTO_TICK_MS = 2000;
+let autoTimer = null;
+function autoTick() {
+    if (!CATALOG?.autoAdapt) return Promise.resolve();
+    const run = pending.then(async () => {
+        if (CATALOG.autoFollow) {
+            // Follow mode: tell the helper which session is selected; it keeps one recording across every tab for
+            // it, and restarts that recording when the session changes. An expired session stops the watching.
+            const alive = Date.parse(current.expiresAt) > Date.now();
+            recording = await companion("/recording/follow", {sessionId: alive ? current.sessionId : null}, current.environment);
+        } else {
+            recording = await companion("/recording");
+        }
+        await followRecording();
+    });
+    pending = run.catch(() => {});
+    return run.catch(() => {});  // An unreadable status is retried on the next tick.
+}
+function scheduleAuto() {
+    if (!CATALOG?.autoAdapt || typeof setTimeout !== "function") return;
+    if (autoTimer) clearTimeout(autoTimer);
+    autoTimer = setTimeout(() => { autoTimer = null; autoTick().then(scheduleAuto); }, AUTO_TICK_MS);
+}
+if (CATALOG?.autoAdapt) {
+    chrome.alarms?.create("awg-auto-adapt", {periodInMinutes: 0.5});
+    chrome.alarms?.onAlarm.addListener(alarm => { if (alarm.name === "awg-auto-adapt") autoTick().then(scheduleAuto); });
+    globalThis.pacReady.then(() => autoTick().then(scheduleAuto), () => {});
+}
+globalThis.awgAutoTick = autoTick;
+
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
     const page = controlsPage(sender.url);
     if (sender.id !== chrome.runtime.id || !page) return;
     const allowDev = allowDevForPage(page);
-    if (!["getState", "setMode", "refreshSessions", "selectSession", "getPac", "createSession", "creationStatus", "setEnvironment", "getAdapters", "createCard", "cardStatus", "configureEgress", "connectAccount", "listAccountFiles", "browseAccountFile", "accountFileSelectionStatus", "getCollectToken", "getSavedCards", "saveCard", "getEgressProfiles", "saveEgressProfile", "saveBrowserEgressProfile", "recordingStatus", "recordingTabs", "startRecording", "stopRecording", "readGateway", "getSessionCa", "getSessionDetails"].includes(message?.type)) return;
+    if (!["getState", "setMode", "refreshSessions", "selectSession", "getPac", "createSession", "creationStatus", "setEnvironment", "getAdapters", "createCard", "cardStatus", "configureEgress", "connectAccount", "listAccountFiles", "browseAccountFile", "accountFileSelectionStatus", "getCollectToken", "getSavedCards", "saveCard", "getEgressProfiles", "saveEgressProfile", "saveBrowserEgressProfile", "recordingStatus", "recordingTabs", "startRecording", "stopRecording", "setFollowPaused", "adaptRecording", "deployAdapter", "adapterDeployStatus", "readGateway", "getSessionCa", "getSessionDetails"].includes(message?.type)) return;
     const operation = pending.then(async () => {
         // Gate environment management per controls URL, never by a saved opt-in.
         // Existing routing remains visible and controllable independently.
@@ -342,7 +439,26 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         }
         if (message.type === "recordingStatus") {
             recording = await companion("/recording");
+            try { await followRecording(); } catch (_) { /* Status stays readable; the developer can start or select by hand. */ }
             return getState();
+        }
+        if (message.type === "adaptRecording") {
+            if (typeof message.captureId !== "string" || !/^CAP[a-f0-9]{32}$/.test(message.captureId)) throw new Error("Invalid recording.");
+            return {...await getState(), adaptResult: await companion("/recording/adapt", {captureId: message.captureId}, recordingEnvironment())};
+        }
+        if (message.type === "deployAdapter") {
+            if (typeof message.captureId !== "string" || !/^CAP[a-f0-9]{32}$/.test(message.captureId)
+                    || typeof message.requestId !== "string" || !/^[a-f0-9-]{36}$/.test(message.requestId) || typeof message.enable !== "boolean"
+                    || (message.expected != null && (typeof message.expected !== "string" || !/^[a-f0-9]{64}$/.test(message.expected))))
+                throw new Error("Invalid deployment.");
+            // `expected` pins the draft the developer reviewed; the helper refuses if it changed since.
+            return {...await getState(), adaptDeploy: await companion("/recording/adapt/deploy",
+                {captureId: message.captureId, enable: message.enable, requestId: message.requestId,
+                 ...(message.expected ? {expected: message.expected} : {})}, recordingEnvironment())};
+        }
+        if (message.type === "adapterDeployStatus") {
+            if (typeof message.requestId !== "string" || !/^[a-f0-9-]{36}$/.test(message.requestId)) throw new Error("Invalid deployment.");
+            return {...await getState(), adaptDeploy: await companion("/recording/adapt/deploy/" + message.requestId, undefined, recordingEnvironment())};
         }
         if (message.type === "recordingTabs") return {...await getState(), recordingTabs: (await companion("/recording/tabs")).tabs};
         if (message.type === "startRecording") {
@@ -354,6 +470,12 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         }
         if (message.type === "stopRecording") {
             recording = await companion("/recording/stop", {});
+            return getState();
+        }
+        if (message.type === "setFollowPaused") {
+            // Held by the helper, so a pause survives rollovers and worker restarts until resumed.
+            if (typeof message.paused !== "boolean") throw new Error("Invalid pause request.");
+            recording = await companion("/recording/follow/pause", {paused: message.paused});
             return getState();
         }
         if (message.type === "configureEgress") return configureEgress(message.settings);
@@ -423,7 +545,11 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         if (message.type === "getSessionCa") result.error = failure.certificateError || "Could not download the session CA. Check the helper and saved session.";
         if (message.type === "readGateway") result.error = failure.gatewayError || "Could not load gateway configuration. Refresh the panel and check the local helper.";
         if (failure.devEnvironmentDisabled) result.error = "Dev requires allow_dev_env=true in the control-panel URL.";
-        if (["recordingStatus", "recordingTabs", "startRecording", "stopRecording"].includes(message.type)) {
+        if (message.type === "adaptRecording") result.adaptError = failure.adaptError || "The recording could not be adapted. Check the local helper and try again.";
+        if (["deployAdapter", "adapterDeployStatus"].includes(message.type)) result.adaptError = failure.adaptError
+            || "The deployment was not confirmed. Check Agent Web Gateway Config before deploying again.";
+        if (result.adaptError) result.error = result.adaptError;
+        if (["recordingStatus", "recordingTabs", "startRecording", "stopRecording", "setFollowPaused"].includes(message.type)) {
             result.error = failure.recordingError || "Recording status is unconfirmed. Check the local helper and refresh recording status before starting another test.";
             if (message.type !== "recordingTabs") result.recording = recording = {...recording, state:"unknown", error:result.error};
         }

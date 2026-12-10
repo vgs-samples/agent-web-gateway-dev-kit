@@ -4,8 +4,9 @@
 #   ./awg test                 run the kit's offline tests (no credentials, nothing sent to VGS)
 #   ./awg setup [--organization AC…]  log in and provision Sandbox credentials
 #   ./awg credentials [dev|sandbox|live]  list saved credential files (never their contents)
-#   ./awg session [--text] [hosts]  create a test-card or synthetic text session (hosts: comma-separated)
-#   ./awg start [--text] [url]      one step: session + control panel helper + CloakBrowser
+#   ./awg session [--text] [--adapter AD…] [hosts]  create a test-card or synthetic text session (hosts: comma-separated; --adapter: the adapter it runs)
+#   ./awg start [--text] [--no-adapt | --review] [url]  session + control panel helper + CloakBrowser; in Sandbox it adapts checkouts automatically (--no-adapt: off)
+#   ./awg adapt [--review] [url]    ./awg start plus the assistant's MCP companion, for checkouts automatic adaptation cannot finish (--review: draft only)
 #   ./awg kernel [url]         session + a Kernel cloud browser routed through it (asks for your Kernel API key once)
 #   ./awg <provider>-login     save or replace an API key: kernel-login, browser-use-login, browserbase-login
 #   ./awg browser-use [--text] [url]  ./awg start, plus a local Chrome DevTools address (--cloud: their cloud browser; asks for your API key once)
@@ -42,6 +43,8 @@ LATEST_TEXT="$STATE_DIR/latest-text-session"
 EGRESS_FILE="$STATE_DIR/.proxy-controls-egress.json"
 HELPER_LOG="$STATE_DIR/helper.log"
 PROFILE_DIR="$STATE_DIR/cloak-profile"
+# Set only by ./awg adapt, never from the environment: they add MCP and gateway-write options to the helper.
+HELPER_UV=(); HELPER_ARGS=(); ADAPT_REVIEW=""; ADAPT_MCP_CONFIG=""; ADAPT_MCP_DIR=""
 
 API="https://sandbox.vgsapi.$DOMAIN"
 [ "$ENVIRONMENT" != live ] || API="https://vgsapi.com"
@@ -335,8 +338,20 @@ text_session_parts() {  # text_session_parts <token> <tenant>
 }
 
 cmd_session() {
-  local mode="" pointer="$LATEST" parts
-  if [ "${1:-}" = --text ]; then mode=--text; pointer="$LATEST_TEXT"; shift; fi
+  local mode="" pointer="$LATEST" parts adapter=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --text) mode=--text; pointer="$LATEST_TEXT"; shift ;;
+      # --adapter names the adapter the new session runs (automatic adaptation passes the one it deployed).
+      --adapter) [ "$#" -ge 2 ] || fail "--adapter needs an adapter ID (AD…)."
+                 [[ "$2" =~ ^AD[A-Za-z0-9]+$ ]] || fail "--adapter needs an adapter ID that begins with AD."
+                 adapter="$2"; shift 2 ;;
+      --*) fail "unknown option for session: $1" ;;
+      *) break ;;
+    esac
+  done
+  [ -z "$adapter" ] || [ "$mode" != --text ] || fail "--adapter is for card sessions; a --text session cannot use one."
+  [ "$#" -le 1 ] || fail "options go before the hosts: ./awg session [--text] [--adapter AD…] [hosts]. Unexpected: ${2}"
   local hosts="${1:-}" token tenant request response code id file
   for tool in curl jq; do have "$tool" || fail "$tool is required. Install it with your package manager (macOS: brew install $tool)."; done
   need_credentials
@@ -385,11 +400,12 @@ cmd_session() {
 
   # The request can hold the egress proxy's password, so it goes to curl as a private file.
   request=$(mktemp "$SESSIONS_DIR/new.XXXXXX")
-  printf '%s\n' "$parts" | jq --arg hosts "$hosts" --arg egress "${AWG_EGRESS:-}" \
+  printf '%s\n' "$parts" | jq --arg hosts "$hosts" --arg egress "${AWG_EGRESS:-}" --arg adapter "$adapter" \
     --slurpfile saved "$([ -n "${AWG_EGRESS:-}" ] && printf '%s' "$EGRESS_FILE" || printf /dev/null)" '
     ([$saved[0].profiles[]? | select((.name | ascii_downcase) == ($egress | ascii_downcase))][0].proxy) as $proxy
     | {data: {type: "reveal-sessions", attributes:
         (. + (if $hosts == "" then {} else {allowed_hosts: ($hosts | split(","))} end)
+         + (if $adapter == "" then {} else {adapter: $adapter} end)
          + (if $proxy then {egress_proxy_settings: $proxy} else {} end))}}' > "$request"
   response=$(mktemp "$SESSIONS_DIR/new.XXXXXX")
   code=$(curl -sS -o "$response" -w '%{http_code}' "$API/reveal-sessions" \
@@ -455,15 +471,79 @@ close_earlier_browser() {
   fail "that browser did not close. Quit it yourself, then run ./awg start again."
 }
 
+# A free local port for the recorder's DevTools address (Bash 3.2: no python, no /dev/urandom tricks).
+free_local_port() {
+  local port
+  for _ in $(seq 1 50); do
+    port=$(( 20000 + (RANDOM * 32768 + RANDOM) % 40000 ))
+    (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null || { printf '%s' "$port"; return 0; }
+  done
+  return 1
+}
+
+port_in_use() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+
+# Automatic adaptation is part of a normal Sandbox start: the browser is watched for checkouts, and a checkout
+# with card traffic and no adapter gets one deployed to this Sandbox tenant and a fresh session, without asking.
+# Running ./awg start in Sandbox is that authorization. --no-adapt (or AWG_ADAPT=off) turns it off; --review
+# keeps the recorder but deploys nothing without the panel's Deploy button. --text sessions have no card.
 cmd_start() {
-  local mode=""
-  if [ "${1:-}" = --text ]; then mode=--text; shift; fi
+  local mode="" adapt_off="" adapting="" cdp_quiet="" by_tool=""
+  case "${AWG_ADAPT:-}" in off|OFF|Off|0|no|false) adapt_off=1 ;; esac
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --help|-h) say "Usage: ./awg start [--text] [--no-adapt | --review] [url]
+Create or reuse a session, start the Control Panel helper and open CloakBrowser (url opens the first tab).
+In Sandbox, automatic adaptation is on: this browser is watched for checkouts, and a checkout with card
+traffic that has no adapter gets one deployed to this Sandbox tenant and a fresh session, without asking.
+Reload the checkout through that session and enter the card again. Nothing is submitted for you.
+The recorder uses a local Chrome DevTools port (AWG_CDP_PORT, or a free one). Pause in the Control Panel.
+--no-adapt  plain start: no recorder, no DevTools port, nothing deployed (AWG_ADAPT=off does the same).
+--review    recorder available; recordings are drafted and deployed only with the panel's Deploy button.
+--text      a synthetic text session for browsing tests; no card, so no adaptation."; return ;;
+      --text) mode=--text; shift ;;
+      --no-adapt) adapt_off=1; shift ;;
+      --review) ADAPT_REVIEW=1; shift ;;
+      --*) fail "unknown option for start: $1" ;;
+      *) break ;;
+    esac
+  done
+  [ -z "$ADAPT_REVIEW" ] || [ -z "$adapt_off" ] || fail "--review and --no-adapt (or AWG_ADAPT=off) cannot be combined."
+  if [ -z "$adapt_off" ] && [ "$mode" != --text ]; then
+    case "$ENVIRONMENT" in sandbox|dev) adapting=1 ;; esac
+  fi
+  [ -z "$ADAPT_MCP_CONFIG" ] || [ -n "$adapting" ] || fail "./awg adapt needs adaptation on: unset AWG_ADAPT and do not combine it with --text."
   local url="${1:-}" host="" session helper_pid extension
+  [ "$#" -le 1 ] || fail "options go before the url: ./awg start [--text] [--no-adapt | --review] [url]"
   for tool in curl jq openssl; do have "$tool" || fail "$tool is required. Install it with your package manager (macOS: brew install $tool)."; done
   need_uv
   ensure_credentials
   need_cloak_license
   close_earlier_browser
+  if [ -n "$adapting" ]; then
+    # The recorder watches through a local DevTools port. Without AWG_CDP_PORT pick a free one for this run.
+    if [ -z "${AWG_CDP_PORT:-}" ]; then
+      AWG_CDP_PORT=$(free_local_port) || fail "no free local port for the recorder; set AWG_CDP_PORT to a free port."
+      [ -n "$ADAPT_MCP_CONFIG" ] || cdp_quiet=1  # The recorder's port, not an address for an agent.
+    fi
+    [[ "$AWG_CDP_PORT" =~ ^[0-9]+$ ]] || fail "AWG_CDP_PORT must be a port number."
+    # If another browser already holds the port, the recorder and MCP would attach to that browser (possibly
+    # someone's signed-in Chrome): stop before anything is created.
+    ! port_in_use "$AWG_CDP_PORT" || fail "port $AWG_CDP_PORT is in use; close the other browser or set AWG_CDP_PORT to a free port."
+    local browser_url="http://127.0.0.1:$AWG_CDP_PORT"
+    if [ -n "$ADAPT_MCP_CONFIG" ]; then
+      # ./awg adapt: the assistant's MCP companion too. No --mcp-write: its adapter tools follow the switches below.
+      HELPER_UV=(--with-requirements "$PANEL_DIR/requirements-mcp.txt")
+      HELPER_ARGS=(--enable-mcp --mcp-directory "$ADAPT_MCP_DIR" --mcp-browser-url "$browser_url")
+    else
+      HELPER_UV=(--with-requirements "$PANEL_DIR/requirements-recording.txt")
+      HELPER_ARGS=()
+    fi
+    # --kit-wrapper: the helper creates the fresh session for a deployed adapter through ./awg session --adapter.
+    HELPER_ARGS+=(--recording-browser-url "$browser_url" --adapter-deploy --kit-wrapper "$KIT_DIR/awg")
+    # Follow mode: with or without a url, every tab, popup and navigation of the kit browser is watched.
+    [ -n "$ADAPT_REVIEW" ] || HELPER_ARGS+=(--auto-adapt --auto-follow)
+  fi
   [ -z "$url" ] || host=$(printf '%s' "$url" | sed -E 's#^[a-z]+://##; s#[/:?].*$##')
   session=$(latest_session "$mode")
   if session_alive "$session" && { [ -z "$host" ] || jq -e --arg h "$host" '(.data.attributes.allowed_hosts // []) | index($h)' "$session" >/dev/null; }; then
@@ -484,9 +564,11 @@ cmd_start() {
   extension="$STATE_DIR/panel-extension/$(date +%s)-$$"
   mkdir -p "$STATE_DIR/panel-extension"
   chmod 700 "$STATE_DIR/panel-extension"
-  PYTHONDONTWRITEBYTECODE=1 uv run --quiet --no-project --python "$PYTHON_VERSION" \
+  # ./awg adapt adds the MCP packages and options; Bash 3.2 needs the +"..." form for empty arrays under set -u.
+  PYTHONDONTWRITEBYTECODE=1 uv run --quiet --no-project --python "$PYTHON_VERSION" ${HELPER_UV[@]+"${HELPER_UV[@]}"} \
     python "$PANEL_DIR/start-proxy-controls.py" --session "$session" --output "$extension" \
-    --environment "$ENVIRONMENT" --credentials-file "$CREDENTIALS" --sessions-dir "$SESSIONS_DIR" --exit-with-pid "$$" > "$HELPER_LOG" 2>&1 &
+    --environment "$ENVIRONMENT" --credentials-file "$CREDENTIALS" --sessions-dir "$SESSIONS_DIR" --exit-with-pid "$$" \
+    ${HELPER_ARGS[@]+"${HELPER_ARGS[@]}"} > "$HELPER_LOG" 2>&1 &
   helper_pid=$!
   # Capture the PID now: EXIT runs after this function's locals leave scope. uv runs the helper as
   # a child, so stop that too; --exit-with-pid covers the case where this script is killed outright.
@@ -498,10 +580,58 @@ cmd_start() {
   done
   grep -q 'Proxy controls are ready' "$HELPER_LOG" || { fail "the control panel helper did not become ready in 30 seconds. Inspect $HELPER_LOG locally."; }
   say "Helper is running. Opening CloakBrowser..."
+  if [ -n "$adapting" ]; then
+    if [ -n "$ADAPT_REVIEW" ]; then
+      # Bash 3.2 misreads an apostrophe inside ${VAR:+…} within double quotes: keep the phrase in a variable.
+      [ -z "$ADAPT_MCP_CONFIG" ] || by_tool=" or the assistant's adapter_deploy tool"
+      say "Adaptation: review. Recordings are drafted; adapters are deployed to this Sandbox tenant only from the panel's Deploy button$by_tool."
+    else
+      say "Automatic adaptation: this browser is watched for checkouts; a checkout with card traffic that has no adapter gets one deployed to this Sandbox tenant and a fresh session, without asking. Pause in the Control Panel; ./awg start --no-adapt turns it off. Nothing is submitted."
+    fi
+  fi
+  if [ -n "$ADAPT_MCP_CONFIG" ]; then
+    say "MCP client configuration: $ADAPT_MCP_CONFIG"
+    say "Add it to your coding agent's MCP settings. Chrome DevTools: http://127.0.0.1:$AWG_CDP_PORT."
+  fi
   say ""
-  # AWG_CDP_PORT also opens Chrome DevTools on that local port, for an agent framework (see ./awg browser-use).
+  # AWG_CDP_PORT also opens Chrome DevTools on that local port, for an agent framework (see ./awg browser-use)
+  # and for the recorder; a port picked only for the recorder is not announced as an agent address.
   cmd_browser --profile "$PROFILE_DIR" --extension "$extension" --session "$session" \
-    ${AWG_CDP_PORT:+--cdp-port "$AWG_CDP_PORT"} ${url:+"$url"}
+    ${AWG_CDP_PORT:+--cdp-port "$AWG_CDP_PORT"} ${cdp_quiet:+--cdp-quiet} ${url:+"$url"}
+}
+
+# ./awg start in adapt mode. Running this command is the developer's authorization for Sandbox adapter
+# deployment from recordings: by default a recording whose card frame has no adapter is profiled, an
+# adapter is drafted and deployed with its bindings enabled, and a fresh session is created, with no prompt.
+# --review drops only the automatic step: deployment then happens on the panel's Deploy button or an
+# explicit adapter_deploy call. MCP is on, with Chrome DevTools on a local port for capture and recording.
+cmd_adapt() {
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --help|-h) say "Usage: ./awg adapt [--review] [url]
+./awg start, plus the assistant's MCP companion (docs/mcp.md), for checkouts automatic adaptation cannot finish
+alone, such as a payment frame that encrypts the card in the browser. Sandbox only.
+Automatic adaptation works as in ./awg start: no address is required, the browser is watched for checkouts,
+and a checkout with card traffic that has no adapter gets one deployed and a fresh session, without asking.
+--review  records only what you start in the panel and only drafts; deploy from the Control Panel's Deploy
+          button or with the assistant's adapter_deploy tool.
+The MCP companion uses the recorder's Chrome DevTools port (AWG_CDP_PORT, or a free one, printed at launch).
+Its adapter tools follow the mode; it gets no other gateway write access."; return ;;
+      --review) ADAPT_REVIEW=1; shift ;;
+      --*) fail "unknown option for adapt: $1" ;;
+      *) break ;;
+    esac
+  done
+  # Before anything is created: adapt mode deploys to the tenant, so it never runs outside Sandbox.
+  case "$ENVIRONMENT" in
+    sandbox|dev) ;;
+    *) fail "./awg adapt runs only in Sandbox." ;;
+  esac
+  ADAPT_MCP_DIR="$STATE_DIR/mcp"
+  mkdir -p "$ADAPT_MCP_DIR"
+  chmod 700 "$STATE_DIR" "$ADAPT_MCP_DIR"
+  ADAPT_MCP_CONFIG="$ADAPT_MCP_DIR/mcp-client.json"
+  cmd_start "$@"
 }
 
 # ---------------------------------------------------------------- Kernel cloud browser
@@ -1240,6 +1370,7 @@ case "${1:-}" in
   credentials) shift; cmd_credentials "$@" ;;
   session)     shift; cmd_session "$@" ;;
   start)       shift; cmd_start "$@" ;;
+  adapt)       shift; cmd_adapt "$@" ;;
   kernel)      shift; cmd_kernel "$@" ;;
   browser-use) shift; cmd_browser_use "$@" ;;
   browserbase) shift; cmd_browserbase "$@" ;;

@@ -1,6 +1,6 @@
 # Provider adapter examples
 
-These examples give a coding assistant a starting point for an integration. Each provider has its own `functions/`, an `adapter.json` specification, `tests.mjs`, and a synthetic HAR for each function in `fixtures/`. They illustrate a few routes, not every destination known to work with the provider.
+These examples give a coding assistant a starting point for an integration. Each provider has its own `functions/`, an `adapter.json` specification, `tests.mjs`, and a synthetic HAR for each function in `fixtures/`. The generic reveal example has no HAR: its tests use inline synthetic requests. They illustrate a few routes, not every destination known to work with the provider.
 
 | Provider | Example | Function flow |
 |---|---|---|
@@ -8,6 +8,7 @@ These examples give a coding assistant a starting point for an integration. Each
 | [CyberSource](cybersource/README.md) | Flex Microform 2.12.1 | Capture context; bridge the pinned SDK for session aliases; encrypt the token payload |
 | [Stripe](stripe/README.md) | Payment Intent confirmation | Reveal submitted form fields and preserve their surrounding payload |
 | [OPPWA](oppwa/README.md) | Checkout form pattern | Reveal PAN and CVV in separate requests |
+| [Generic reveal](generic-reveal/README.md) | Drafted adapter for unencrypted card fields | Reveal the fields named in the binding's inputs |
 
 Bindings determine when functions run: the host, method, and path must match, and the function runs at its configured request or response phase. Each provider guide includes a swimlane diagram marking those trigger points.
 

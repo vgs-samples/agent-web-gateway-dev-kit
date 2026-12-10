@@ -1,6 +1,7 @@
 """Selected-tab HAR recorder. Captured headers and bodies are intentionally unredacted."""
 import asyncio
 import base64
+from copy import deepcopy
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -25,12 +26,150 @@ def encoded_body(data):
         return {'text': base64.b64encode(data).decode('ascii'), 'encoding': 'base64'}
 
 
-def body_allowed(data, meta):
-    if len(data) > meta['maxBodyBytes'] or meta['capturedBodyBytes'] + len(data) > meta['maxTotalBodyBytes']:
+def bare_url(url):
+    """A URL without credentials, query or fragment; None when there is nothing to report."""
+    if not url: return None
+    parts = urlsplit(url)
+    if parts.scheme not in ('http', 'https'): return url.split('?', 1)[0].split('#', 1)[0][:200]
+    return f'{parts.scheme}://{parts.hostname or ""}{":" + str(parts.port) if parts.port else ""}{parts.path}'
+
+
+def url_origin(url):
+    parts = urlsplit(url or '')
+    if parts.scheme not in ('http', 'https') or not parts.hostname: return None
+    return f'{parts.scheme}://{parts.hostname}{":" + str(parts.port) if parts.port else ""}'
+
+
+def frame_fields(request):
+    # request.frame raises for service-worker and some detached requests; attribution is best-effort.
+    try:
+        frame = request.frame
+        parent = frame.parent_frame
+        return {'_frameUrl': bare_url(frame.url), '_frameParentUrl': bare_url(parent.url) if parent else None,
+                '_frameIsMain': parent is None}
+    except Exception:
+        return {'_frameUrl': None, '_frameParentUrl': None, '_frameIsMain': None}
+
+
+# Attribute data only. Never read .value or any typed content.
+FRAME_INPUTS_JS = """(limit) => {
+  const names = ['type', 'name', 'id', 'autocomplete', 'placeholder', 'aria-label', 'inputmode', 'maxlength'];
+  const all = Array.from(document.querySelectorAll('input, select, textarea'));
+  return {count: all.length, inputs: all.slice(0, limit).map(el => {
+    const row = {tag: el.tagName.toLowerCase()};
+    for (const name of names) {
+      const value = el.getAttribute(name);
+      if (value !== null) row[name] = value.slice(0, 120);
+    }
+    const data = {};
+    for (const attr of Array.from(el.attributes)) {
+      if (attr.name.startsWith('data-') && Object.keys(data).length < 20) data[attr.name.slice(0, 60)] = attr.value.slice(0, 60);
+    }
+    if (Object.keys(data).length) row.data = data;
+    return row;
+  })};
+}"""
+MAX_FRAMES, MAX_FRAME_INPUTS = 50, 200
+FRAME_DEBOUNCE = 1.0  # Seconds after a frame attaches or navigates before the inventory is refreshed.
+
+
+async def frame_inventory(page):
+    """Every frame of a page (capped), each with origin details and input attributes; unreadable frames get `error`."""
+    main = page.main_frame
+    main_origin = url_origin(main.url)
+    rows = []
+    for frame in page.frames[:MAX_FRAMES]:
+        parent = frame.parent_frame
+        origin = url_origin(frame.url)
+        row = {'url': bare_url(frame.url), 'origin': origin, 'parentOrigin': url_origin(parent.url) if parent else None,
+               'parentUrl': bare_url(parent.url) if parent else None,
+               'crossOrigin': frame is not main and origin != main_origin, 'name': (frame.name or '')[:120], 'inputs': []}
+        try:
+            found = await asyncio.wait_for(frame.evaluate(FRAME_INPUTS_JS, MAX_FRAME_INPUTS), timeout=5)
+            row['inputs'] = found['inputs']
+            if found['count'] > len(found['inputs']): row['inputsOmitted'] = found['count'] - len(found['inputs'])
+        except Exception:
+            row['error'] = True
+        rows.append(row)
+    return rows
+
+
+def recordable_page(url):
+    """A page a follow capture attaches to: http(s), or blank before its first navigation. Never extension,
+    DevTools or other browser-internal pages."""
+    scheme = urlsplit(url or '').scheme
+    return scheme in ('http', 'https') or (url or '') in ('', 'about:blank')
+
+
+MAX_UNION_FRAMES = 200  # Frames a recording's cumulative inventory keeps (several pages, long browsing).
+
+
+def has_card_fields(row):
+    try:
+        from checkout_profile import classify_field
+    except ImportError:
+        return False
+    return any(classify_field(attrs) for attrs in row.get('inputs') or [])
+
+
+def _protected(union):
+    """Frames with card fields and every ancestor of one: never evicted for a frame without card fields."""
+    keep = set()
+    for key, row in union.items():
+        if has_card_fields(row):
+            while key and key not in keep:
+                keep.add(key)
+                key = (union.get(key) or {}).get('parentUrl')
+    return keep
+
+
+def merge_frames(union, rows):
+    """Merge one inventory into a recording's cumulative one, keyed by bare frame URL.
+
+    Inputs are unioned (a frame that once had card fields keeps them); an unreadable frame never erases what an
+    earlier read found. At MAX_UNION_FRAMES the oldest frame without card fields (and not an ancestor of one) makes
+    room; a frame with card fields is never the one dropped."""
+    for row in rows or []:
+        key = row.get('url')
+        if not key: continue
+        known = union.get(key)
+        if known is None:
+            if len(union) >= MAX_UNION_FRAMES:
+                protected = _protected(union)
+                victim = next((k for k in union if k not in protected), None)
+                if victim is None: continue  # Everything held is card evidence: keep it.
+                del union[victim]
+            union[key] = {**row, 'inputs': list(row.get('inputs') or [])}
+            continue
+        if row.get('error'):
+            continue
+        seen = {json.dumps(item, sort_keys=True) for item in known['inputs']}
+        for item in row.get('inputs') or []:
+            if len(known['inputs']) >= MAX_FRAME_INPUTS: break
+            if json.dumps(item, sort_keys=True) not in seen:
+                known['inputs'].append(item)
+                seen.add(json.dumps(item, sort_keys=True))
+        known.pop('error', None)
+        for field in ('origin', 'parentOrigin', 'parentUrl', 'crossOrigin', 'name'):
+            if row.get(field) is not None: known[field] = row[field]
+    return union
+
+
+def body_allowed(data, meta, request=False):
+    # A follow capture gives request bodies their own allowance, which responses cannot consume: the card
+    # request's body must survive a page full of large responses. Otherwise one total covers both.
+    own = request and 'maxRequestBodyBytes' in meta
+    used, limit = ('capturedRequestBodyBytes', 'maxRequestBodyBytes') if own else ('capturedBodyBytes', 'maxTotalBodyBytes')
+    if len(data) > meta['maxBodyBytes'] or meta[used] + len(data) > meta[limit]:
         meta['bodyErrors'] += 1
         return False
-    meta['capturedBodyBytes'] += len(data)
+    meta[used] += len(data)
     return True
+
+
+# Response bodies a follow capture does not keep: they carry no card or key material and would eat its budget.
+FOLLOW_SKIP_RESPONSE_TYPES = ('image', 'font', 'media', 'stylesheet')
+FOLLOW_REQUEST_BUDGET = 25000000  # Bytes of request bodies per follow capture.
 
 
 def cookies(headers, response=False):
@@ -80,7 +219,10 @@ class CaptureStore:
         for path in sorted(self.directory.glob('CAP*.har'), reverse=True):
             if not re.fullmatch(r'CAP[a-f0-9]{32}', path.stem) or path.is_symlink(): continue
             har = self.read(path.stem)
-            rows.append({'captureId': path.stem, **har['log']['_capture'], 'entries': len(har['log']['entries'])})
+            # The frame inventory stays in the HAR; listings carry only its size.
+            meta = {key: value for key, value in har['log']['_capture'].items() if key != 'frames'}
+            if 'frames' in har['log']['_capture']: meta['frameCount'] = len(har['log']['_capture']['frames'] or [])
+            rows.append({'captureId': path.stem, **meta, 'entries': len(har['log']['entries'])})
         return sorted(rows, key=lambda row: row.get('startedAt', ''), reverse=True)
 
 
@@ -90,12 +232,14 @@ class BrowserCapture:
         self.url_filter = url_filter
         self.playwright = self.browser = self.selected = self.recording = None
         self.pages = {}
+        self.last_frames = []
         self.lock = asyncio.Lock()
 
     async def connect(self):
         if self.browser and self.browser.is_connected(): return
         if self.recording:
-            await self.stop('browser-disconnected')
+            # A capture kept in memory (follow mode) is not written here: only its owner decides to save it.
+            await self.stop('browser-disconnected', save=self.recording['persist'])
         if self.playwright: await self.playwright.stop()
         from playwright.async_api import async_playwright
         self.playwright = await async_playwright().start()
@@ -142,21 +286,31 @@ class BrowserCapture:
             raise ValueError('The selected tab is no longer an HTTP or HTTPS page.')
         return page
 
-    async def start(self, max_entries=2000, max_body_bytes=20000000, max_total_body_bytes=100000000):
+    async def start(self, max_entries=2000, max_body_bytes=20000000, max_total_body_bytes=100000000, *,
+                    follow=False, persist=True, frames=None):
+        """Record the selected tab; with follow=True, every http(s) page of the browser, including tabs and popups
+        opened later (never extension or DevTools pages). persist=False keeps the capture in memory until
+        stop(save=True) writes it once: nothing reaches the disk for a capture that is discarded."""
         await self.connect()
         if self.recording: raise ValueError('A capture is already running. Stop it first.')
         if (not 1 <= max_entries <= 10000 or not 1 <= max_body_bytes <= 100000000
                 or not 1 <= max_total_body_bytes <= 500000000):
             raise ValueError('Capture limits are out of range.')
-        page = self.page(allow_blank=True)
+        page = None if follow else self.page(allow_blank=True)
         capture_id = 'CAP' + uuid.uuid4().hex
-        meta = {'tabId': self.selected, 'url': page.url, 'startedAt': now(), 'state': 'recording',
-                'unredacted': True, 'maxEntries': max_entries, 'maxBodyBytes': max_body_bytes,
+        meta = {'tabId': None if follow else self.selected, 'url': '' if follow else page.url, 'startedAt': now(),
+                'state': 'recording', 'unredacted': True, 'maxEntries': max_entries, 'maxBodyBytes': max_body_bytes,
                 'maxTotalBodyBytes': max_total_body_bytes, 'capturedBodyBytes': 0,
                 'omittedRequests': 0, 'excludedRequests': 0, 'bodyErrors': 0}
+        if follow:
+            meta.update(follow=True, maxRequestBodyBytes=min(FOLLOW_REQUEST_BUDGET, max_total_body_bytes),
+                        capturedRequestBodyBytes=0)
         har = {'log': {'version': '1.2', 'creator': {'name': 'Agent Web Gateway Testing', 'version': '1.8.1'},
                        'pages': [], 'entries': [], '_capture': meta}}
-        record = {'id': capture_id, 'har': har, 'requests': {}, 'tasks': set(), 'page': page, 'listeners': {}}
+        record = {'id': capture_id, 'har': har, 'requests': {}, 'tasks': set(), 'page': page, 'pages': {},
+                  'contexts': [], 'follow': follow, 'persist': persist, 'pageCount': 0,
+                  # frames: a union carried over from an earlier capture of the same session (follow mode).
+                  'frames': merge_frames({}, deepcopy(frames or [])), 'frameRefresh': None, 'checkpoint': None}
         self.recording = record
 
         def task(coro):
@@ -164,52 +318,120 @@ class BrowserCapture:
             record['tasks'].add(pending)
             pending.add_done_callback(record['tasks'].discard)
 
-        def request_started(request):
-            if urlsplit(request.url).scheme not in ('http', 'https'): return
-            if self.url_filter and not self.url_filter(request.url):
-                meta['excludedRequests'] += 1
-                return
-            if len(har['log']['entries']) >= max_entries:
-                meta['omittedRequests'] += 1
-                return
-            entry = {'startedDateTime': now(), 'time': 0, 'request': {'method': request.method, 'url': request.url,
-                'httpVersion': '', 'headers': [], 'queryString': [{'name': k, 'value': v} for k, v in parse_qsl(urlsplit(request.url).query, keep_blank_values=True)],
-                'cookies': [], 'headersSize': -1, 'bodySize': -1},
-                'response': {'status': 0, 'statusText': '', 'httpVersion': '', 'headers': [], 'cookies': [],
-                    'content': {'size': 0, 'mimeType': ''}, 'redirectURL': '', 'headersSize': -1, 'bodySize': -1},
-                'cache': {}, 'timings': {'send': 0, 'wait': 0, 'receive': 0},
-                '_requestId': 'REQ' + uuid.uuid4().hex, '_resourceType': request.resource_type, '_state': 'pending'}
-            har['log']['entries'].append(entry)
-            record['requests'][request] = entry
-            task(self.request_details(request, entry, meta))
+        def frame_changed(_frame=None):
+            # Debounced: a burst of frame events refreshes the cumulative inventory once.
+            record['frameDirty'] = True
+            if record['frameRefresh'] and not record['frameRefresh'].done(): return
+            async def refresh_while_dirty():
+                while record.get('frameDirty'):
+                    record['frameDirty'] = False
+                    await self.refresh_frames(record, delay=FRAME_DEBOUNCE)
+            record['frameRefresh'] = asyncio.create_task(refresh_while_dirty())
 
-        def request_finished(request):
-            if request in record['requests']: task(self.finish(request, record['requests'][request], meta))
+        def attach(target, force=False):
+            if target in record['pages'] or target.is_closed() or not (force or recordable_page(target.url)): return
+            record['pageCount'] += 1
+            marker = f"P{record['pageCount']}"  # Which page of a follow capture sent the request.
 
-        def request_failed(request):
-            if request in record['requests']:
-                entry = record['requests'][request]
-                entry.update(_state='failed', _error=request.failure or 'Request failed')
-                task(self.finish(request, entry, meta, failed=True))
+            def request_started(request):
+                if urlsplit(request.url).scheme not in ('http', 'https'): return
+                if self.url_filter and not self.url_filter(request.url):
+                    meta['excludedRequests'] += 1
+                    return
+                if len(har['log']['entries']) >= max_entries:
+                    meta['omittedRequests'] += 1
+                    return
+                entry = {'startedDateTime': now(), 'time': 0, 'request': {'method': request.method, 'url': request.url,
+                    'httpVersion': '', 'headers': [], 'queryString': [{'name': k, 'value': v} for k, v in parse_qsl(urlsplit(request.url).query, keep_blank_values=True)],
+                    'cookies': [], 'headersSize': -1, 'bodySize': -1},
+                    'response': {'status': 0, 'statusText': '', 'httpVersion': '', 'headers': [], 'cookies': [],
+                        'content': {'size': 0, 'mimeType': ''}, 'redirectURL': '', 'headersSize': -1, 'bodySize': -1},
+                    'cache': {}, 'timings': {'send': 0, 'wait': 0, 'receive': 0},
+                    '_requestId': 'REQ' + uuid.uuid4().hex, '_resourceType': request.resource_type, '_state': 'pending',
+                    **frame_fields(request)}
+                if follow: entry['_page'] = marker
+                har['log']['entries'].append(entry)
+                record['requests'][request] = entry
+                task(self.request_details(request, entry, meta))
 
-        def page_closed():
-            meta['tabClosed'] = True
+            def request_finished(request):
+                if request in record['requests']: task(self.finish(request, record['requests'][request], meta))
 
-        record['listeners'] = {'request': request_started, 'requestfinished': request_finished,
-                               'requestfailed': request_failed, 'close': page_closed}
-        for event, listener in record['listeners'].items(): page.on(event, listener)
-        # Save a checkpoint immediately. On an unclean shutdown it is explicitly incomplete.
-        self.store.write(capture_id, har)
-        async def checkpoint():
-            while True:
-                await asyncio.sleep(5)
-                try:
-                    meta['checkpointAt'] = now()
-                    self.store.write(capture_id, har)
-                except OSError:
-                    meta['checkpointError'] = True
-        record['checkpoint'] = asyncio.create_task(checkpoint())
+            def request_failed(request):
+                if request in record['requests']:
+                    entry = record['requests'][request]
+                    entry.update(_state='failed', _error=request.failure or 'Request failed')
+                    task(self.finish(request, entry, meta, failed=True))
+
+            def page_closed():
+                if follow:
+                    detach(target)  # The other pages keep recording.
+                else:
+                    meta['tabClosed'] = True
+
+            listeners = {'request': request_started, 'requestfinished': request_finished,
+                         'requestfailed': request_failed, 'close': page_closed,
+                         'frameattached': frame_changed, 'framenavigated': frame_changed}
+            for event, listener in listeners.items(): target.on(event, listener)
+            record['pages'][target] = listeners
+            frame_changed()  # The frames already present on this page.
+
+        def detach(target):
+            for event, listener in (record['pages'].pop(target, None) or {}).items():
+                try: target.remove_listener(event, listener)
+                except Exception: pass
+
+        record['detach'] = detach
+        if follow:
+            for context in self.browser.contexts:
+                context.on('page', attach)  # New tabs and popups.
+                record['contexts'].append((context, attach))
+                for existing in list(context.pages): attach(existing)
+        else:
+            attach(page, force=True)
+        if persist:
+            # Save a checkpoint immediately. On an unclean shutdown it is explicitly incomplete.
+            self.store.write(capture_id, har)
+            async def checkpoint():
+                while True:
+                    await asyncio.sleep(5)
+                    try:
+                        meta['checkpointAt'] = now()
+                        self.store.write(capture_id, har)
+                    except OSError:
+                        meta['checkpointError'] = True
+            record['checkpoint'] = asyncio.create_task(checkpoint())
         return {'captureId': capture_id, **meta}
+
+    async def frames(self):
+        """Frames of the selected tab with input attributes (never values). Unreadable frames carry `error`.
+        While recording: the cumulative inventory of every frame seen so far on every recorded page, refreshed now."""
+        record = self.recording
+        if not record:
+            return await frame_inventory(self.page())
+        seen = await self.refresh_frames(record)
+        rows = deepcopy(list(record['frames'].values()))
+        for row in rows:
+            # `present`: in the pages right now. The union also keeps frames that have gone (for the saved decision).
+            row['present'] = row['url'] in seen
+        return rows
+
+    async def refresh_frames(self, record, delay=0):
+        """Merge fresh inventories of the recorded pages into the recording's union; failures keep what is there.
+        Returns the frame URLs read in the pages now."""
+        if delay: await asyncio.sleep(delay)
+        seen = set()
+        for target in list(record['pages']):
+            try:
+                if target.is_closed() or (record['follow'] and not recordable_page(target.url)): continue
+                rows = await asyncio.wait_for(frame_inventory(target), timeout=15)
+                seen.update(row['url'] for row in rows if row.get('url'))
+                merge_frames(record['frames'], rows)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+        return seen
 
     async def request_details(self, request, entry, meta):
         try:
@@ -219,7 +441,7 @@ class BrowserCapture:
             if data is not None:
                 entry['request']['bodySize'] = len(data)
                 mime = next((h['value'] for h in headers if h['name'].lower() == 'content-type'), '')
-                if not body_allowed(data, meta):
+                if not body_allowed(data, meta, request=True):
                     entry['request']['_bodyError'] = 'Body exceeds configured per-body or total capture limit'
                 else:
                     body = encoded_body(data)
@@ -237,16 +459,19 @@ class BrowserCapture:
                 target.update(status=response.status, statusText=response.status_text, headers=headers,
                     cookies=cookies(headers, True), redirectURL=next((h['value'] for h in headers if h['name'].lower() == 'location'), ''))
                 target['content']['mimeType'] = next((h['value'] for h in headers if h['name'].lower() == 'content-type'), '')
-                try:
-                    data = await response.body()
-                    target['content']['size'] = len(data)
-                    if body_allowed(data, meta):
-                        target['content'].update(encoded_body(data))
-                    else:
-                        target['content']['_error'] = 'Body exceeds configured per-body or total capture limit'
-                except Exception:
-                    target['content']['_error'] = 'Body unavailable (redirect, closed tab, browser eviction, or configured size limit)'
-                    meta['bodyErrors'] += 1
+                if meta.get('follow') and request.resource_type in FOLLOW_SKIP_RESPONSE_TYPES:
+                    target['content']['_omitted'] = 'Response body not kept for this resource type in follow mode'
+                else:
+                    try:
+                        data = await response.body()
+                        target['content']['size'] = len(data)
+                        if body_allowed(data, meta):
+                            target['content'].update(encoded_body(data))
+                        else:
+                            target['content']['_error'] = 'Body exceeds configured per-body or total capture limit'
+                    except Exception:
+                        target['content']['_error'] = 'Body unavailable (redirect, closed tab, browser eviction, or configured size limit)'
+                        meta['bodyErrors'] += 1
             timing = request.timing
             end = max(0, timing.get('responseEnd', 0))
             start = max(0, timing.get('requestStart', 0))
@@ -256,12 +481,18 @@ class BrowserCapture:
         except Exception:
             entry.update(_state='incomplete', _error='Browser disconnected or request details unavailable')
 
-    async def stop(self, reason='stopped'):
+    async def stop(self, reason='stopped', save=True):
+        """Finish the capture. save=False discards it: nothing is written, and an earlier checkpoint is removed."""
         record = self.recording
         if not record: raise ValueError('No capture is running.')
-        for event, listener in record['listeners'].items(): record['page'].remove_listener(event, listener)
-        record['checkpoint'].cancel()
-        await asyncio.gather(record['checkpoint'], return_exceptions=True)
+        attached = list(record['pages'])
+        for target in attached: record['detach'](target)
+        for context, listener in record['contexts']:
+            try: context.remove_listener('page', listener)
+            except Exception: pass
+        if record['checkpoint']:
+            record['checkpoint'].cancel()
+            await asyncio.gather(record['checkpoint'], return_exceptions=True)
         if record['tasks']:
             _, pending = await asyncio.wait(list(record['tasks']), timeout=10)
             for task in pending: task.cancel()
@@ -270,12 +501,37 @@ class BrowserCapture:
             if entry['_state'] == 'pending':
                 entry.update(_state='incomplete', _error='Capture stopped before request completed')
         meta = record['har']['log']['_capture']
+        refresh = record.get('frameRefresh')
+        if refresh and not refresh.done():
+            refresh.cancel()
+            await asyncio.gather(refresh, return_exceptions=True)
+        read = False
+        if save:
+            pages = [record['page']] if record['page'] is not None else []
+            pages += [target for target in attached if target not in pages]
+            try:
+                for target in pages:
+                    if not target.is_closed() and (not record['follow'] or recordable_page(target.url)):
+                        merge_frames(record['frames'], await asyncio.wait_for(frame_inventory(target), timeout=15))
+                        read = True
+            except Exception:
+                meta['framesError'] = 'Frame inventory unavailable'
+        # Every frame seen during the recording, not only the pages as they are now (they may have moved on).
+        if record['frames'] or read:
+            meta['frames'] = list(record['frames'].values())
         meta.update(state=reason, stoppedAt=now())
         meta['incompleteEntries'] = sum(e['_state'] in ('pending', 'incomplete') for e in record['har']['log']['entries'])
-        self.store.write(record['id'], record['har'])
+        path = self.store.path(record['id'])
+        if save:
+            self.store.write(record['id'], record['har'])
+        else:
+            path.unlink(missing_ok=True)
         self.recording = None
-        return {'captureId': record['id'], 'path': str(self.store.path(record['id'])),
-                'entries': len(record['har']['log']['entries']), **meta}
+        self.last_frames = list(record['frames'].values())  # For a follow rollover that carries them on.
+        summary = {key: value for key, value in meta.items() if key != 'frames'}
+        if 'frames' in meta: summary['frameCount'] = len(meta['frames'])
+        return {'captureId': record['id'], 'path': str(path) if save else None, 'saved': save,
+                'entries': len(record['har']['log']['entries']), **summary}
 
     def status(self):
         if not self.recording: return {'recording': False, 'selectedTab': self.selected}
@@ -283,6 +539,6 @@ class BrowserCapture:
                 'entries': len(self.recording['har']['log']['entries']), **self.recording['har']['log']['_capture']}
 
     async def close(self):
-        if self.recording: await self.stop('mcp-disconnected')
+        if self.recording: await self.stop('mcp-disconnected', save=self.recording['persist'])
         # Disconnect Playwright; never close the user's browser or its tabs.
         if self.playwright: await self.playwright.stop()

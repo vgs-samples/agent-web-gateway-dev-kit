@@ -1,0 +1,60 @@
+{
+  "name": "generic-reveal",
+  "hosts": [
+    "payments.example"
+  ],
+  "functions": {
+    "reveal": {
+      "file": "functions/reveal.star",
+      "extension_point": "route.request",
+      "inputs": [
+        {
+          "name": "content_type",
+          "required": true
+        },
+        {
+          "name": "pan_fields",
+          "required": false
+        },
+        {
+          "name": "cvc_fields",
+          "required": false
+        },
+        {
+          "name": "path_glob",
+          "required": false
+        }
+      ]
+    }
+  },
+  "bindings": [
+    {
+      "key": "reveal-1-payments-example",
+      "function": "reveal",
+      "enabled": false,
+      "when": {
+        "host": "payments.example",
+        "method": "POST",
+        "path": "/v1/checkouts/*"
+      },
+      "inputs": {
+        "content_type": {
+          "from": "constant",
+          "value": "form"
+        },
+        "pan_fields": {
+          "from": "constant",
+          "value": "[\"card.number\"]"
+        },
+        "cvc_fields": {
+          "from": "constant",
+          "value": "[\"card.cvv\"]"
+        },
+        "path_glob": {
+          "from": "constant",
+          "value": "/v1/checkouts/*"
+        }
+      }
+    }
+  ]
+}

@@ -39,6 +39,8 @@ The [checkout adapter skill](../skills/vgs-checkout-adapter/SKILL.md) includes t
 3. [Register the functions, adapter, and bindings](../skills/vgs-checkout-adapter/references/deploy-adapters.md), then [verify them through the gateway](../skills/vgs-checkout-adapter/references/gateway-verification.md).
 4. [Debug a failing adapter](../skills/vgs-checkout-adapter/references/debug-adapters.md) by reproducing the captured request and testing the repair.
 
+For a checkout whose payment frame has no adapter yet, `./awg start` in Sandbox [adapts to it automatically](mcp.md#6-adapt-to-an-unknown-checkout-frame), with no link and no extra command: it watches every tab of its browser, and when a checkout shows card traffic, it drafts an adapter, deploys it to your Sandbox tenant and creates a fresh session (a checkout an existing adapter covers just gets a fresh session with it). `./awg start --no-adapt` turns this off, `--review` drafts only, and `./awg adapt` adds the MCP companion so your assistant can finish what automatic adaptation cannot. The [agentic adapter guide](../skills/vgs-checkout-adapter/references/agentic-adapter.md) describes the loop.
+
 The local runner tests function logic; it does not establish gateway or merchant compatibility. Runtime setup requires Docker. The separate Capture Console mentioned in the capture guide is not bundled; you can also start with an existing HAR.
 
 ## What you need before the labs
