@@ -1010,15 +1010,16 @@ bb_cleanup() {
 
 # The browser to create: the reveal session as Browserbase's external proxy, trusting the session's certificate authority.
 bb_browser_body() {  # bb_browser_body <session file> <certificate id> <extension id or empty>
-  jq --arg cert "$2" --arg ext "$3" --arg project "${BROWSERBASE_PROJECT_ID:-}" '
+  jq -e --arg cert "$2" --arg ext "$3" --arg project "${BROWSERBASE_PROJECT_ID:-}" '
     def unpct: gsub("%(?<h>[0-9A-Fa-f]{2})"; (.h | ascii_downcase | explode
       | map(if . > 96 then . - 87 else . - 48 end) | [.[0] * 16 + .[1]] | implode));
     .data.attributes.proxy as $p
-    | ($p.url | capture("^(?<scheme>https?)://(?<user>[^:@/]+):(?<pass>[^@/]+)@(?<host>[^:/@]+):(?<port>[0-9]+)")) as $u
+    | ($p.url | capture("^(?<scheme>https?)://(?<user>[^:@/?#\\s]+):(?<pass>[^@/?#\\s]+)@(?<host>[^:/@?#\\s]+):(?<port>[0-9]{1,5})/?\\z")
+       | select((.port | tonumber) >= 1 and (.port | tonumber) <= 65535)) as $u
     | {timeout: 1800, keepAlive: true,
        proxies: [{type: "external", server: ($u.scheme + "://" + $u.host + ":" + $u.port),
                   username: ($u.user | unpct), password: ($u.pass | unpct)}],
-       proxySettings: {caCertificates: [$cert]}}
+       proxySettings: {caCertificates: [$cert]}, browserSettings: {solveCaptchas: false}}
       + (if $project == "" then {} else {projectId: $project} end)
       + (if $ext == "" then {} else {extensionId: $ext} end)' "$1" 2>/dev/null
 }
@@ -1026,6 +1027,7 @@ bb_browser_body() {  # bb_browser_body <session file> <certificate id> <extensio
 # Registers the session with Browserbase and starts a browser on it. Sets BB_CERTIFICATE and BB_BROWSER,
 # and leaves Browserbase's answer in BB_BODY. Returns 1 with the reason printed when Browserbase refuses.
 bb_start_browser() {  # bb_start_browser <session file> <extension id or empty>
+  local body
   BB_CA="$STATE_DIR/browserbase-ca.$$.pem"
   jq -er '.data.attributes.proxy.ca_bundle' "$1" > "$BB_CA" 2>/dev/null || { say "The saved session has no certificate authority."; return 1; }
   bb_upload /certificates "$BB_CA" application/x-pem-file
@@ -1037,7 +1039,8 @@ bb_start_browser() {  # bb_start_browser <session file> <extension id or empty>
   fi
   BB_CERTIFICATE=$(jq -r '.id // empty' "$BB_BODY")
   [ -n "$BB_CERTIFICATE" ] || { say "Browserbase returned no certificate id."; return 1; }
-  bb_call POST /sessions "$(bb_browser_body "$1" "$BB_CERTIFICATE" "$2")"
+  body=$(bb_browser_body "$1" "$BB_CERTIFICATE" "$2") || { say "The saved session has no usable proxy details."; return 1; }
+  bb_call POST /sessions "$body"
   if ! bb_ok; then
     say "Browserbase answered HTTP $BB_CODE: $(bb_reason)"
     [ "$BB_CODE" != 401 ] || say "Browserbase did not accept the API key. Check it in your Browserbase project settings, then save a new one with:  ./awg browserbase-login"
@@ -1055,6 +1058,7 @@ bb_start_browser() {  # bb_start_browser <session file> <extension id or empty>
 # passes through the session.
 cmd_browserbase() {
   local url="${1:-}" host="" session browser_id live="" site="" cdp extension_id="" runtime_id="" helper_port=""
+  local panel_url="" panel_live="" attempt
   local -a tabs=()
   case "$url" in
     --help|-h) say "Usage: ./awg browserbase [url]
@@ -1076,6 +1080,8 @@ The first run asks for your Browserbase API key and saves it. BROWSERBASE_PROJEC
     session=$(latest_session)
   fi
   bb_browser_body "$session" "" "" >/dev/null || fail "the saved session has no usable proxy details. Create a new one with ./awg session"
+  jq -e '.data.attributes.proxy.ca_bundle | strings | select(length > 0)' "$session" >/dev/null 2>&1 \
+    || fail "the saved session has no certificate authority. Create a new one with ./awg session"
 
   # The panel and Browserbase's answers hold this session's credentials, so everything is removed on the way out.
   trap bb_cleanup EXIT
@@ -1135,7 +1141,8 @@ The first run asks for your Browserbase API key and saves it. BROWSERBASE_PROJEC
     # Browserbase does not say which ID Chrome gave the panel, so ask the browser. The connect address
     # controls the browser, so it goes over stdin, not the command line.
     runtime_id=$(printf '%s\n' "$cdp" | PYTHONDONTWRITEBYTECODE=1 uv run --quiet --no-project --python "$PYTHON_VERSION" \
-      --with websockets==15.0.1 python "$KIT_DIR/tools/browserbase/panel-id.py" 2>/dev/null | tr -cd 'a-p') || runtime_id=""
+      --with websockets==15.0.1 python "$KIT_DIR/tools/browserbase/panel-id.py" 2>/dev/null) || runtime_id=""
+    [[ "$runtime_id" =~ ^[a-p]{32}$ ]] || runtime_id=""
   fi
   if [ -n "$runtime_id" ]; then
     if [ -n "$helper_port" ]; then
@@ -1155,7 +1162,8 @@ The first run asks for your Browserbase API key and saves it. BROWSERBASE_PROJEC
     else
       say "Control Panel: session details only. The route is fixed on the session's proxy."
     fi
-    tabs+=("chrome-extension://$runtime_id/popup.html")
+    panel_url="chrome-extension://$runtime_id/popup.html"
+    tabs+=("$panel_url")
   fi
   [ -z "$url" ] || tabs+=("$url")
   if [ ${#tabs[@]} -gt 0 ]; then
@@ -1168,23 +1176,34 @@ The first run asks for your Browserbase API key and saves it. BROWSERBASE_PROJEC
     fi
   fi
   [ -n "$runtime_id" ] || say "Control Panel: not loaded in this browser. Read the session's stand-ins from the session file instead."
-  # Browserbase's live view shows one tab per link, so give the Control Panel's tab and the website's, not the blank first tab.
-  bb_call GET "/sessions/$browser_id/debug"
-  if bb_ok; then
-    live=$(jq -r --arg tab "${runtime_id:+chrome-extension://$runtime_id/}" \
-      '([.pages[]? | select($tab != "" and (.url | startswith($tab)))][0].debuggerFullscreenUrl) // .debuggerFullscreenUrl // empty' "$BB_BODY")
-    site=$(jq -r --arg tab "$url" '[.pages[]? | select($tab != "" and (.url | startswith($tab)))][0].debuggerFullscreenUrl // empty' "$BB_BODY")
-  fi
-  if [ -n "$live" ]; then
-    say "Watch and control it here (keep these links private; each controls the browser):"
-    say "  ${runtime_id:+Control Panel: }$live"
-    [ -z "$site" ] || say "  $host: $site"
+  # Live view URLs are tab-specific. The Control Panel can take a moment to appear in the page list.
+  for attempt in 1 2 3; do
+    bb_call GET "/sessions/$browser_id/debug"
+    if bb_ok; then
+      live=$(jq -r '.debuggerFullscreenUrl // empty' "$BB_BODY" 2>/dev/null || true)
+      panel_live=$(jq -r --arg tab "$panel_url" \
+        'first(.pages[]? | select($tab != "" and .url == $tab) | .debuggerFullscreenUrl | strings | select(length > 0)) // empty' "$BB_BODY" 2>/dev/null || true)
+      site=$(jq -r --arg tab "$url" \
+        'first(.pages[]? | select($tab != "" and (.url | startswith($tab))) | .debuggerFullscreenUrl | strings | select(length > 0)) // empty' "$BB_BODY" 2>/dev/null || true)
+    fi
+    if [ -z "$panel_url" ] || [ -n "$panel_live" ] || [ "$attempt" -eq 3 ]; then break; fi
+    sleep 0.5
+  done
+  if [ -n "$panel_live" ]; then
+    say "Open the Control Panel in Browserbase. Keep this link private."
+    say "  $panel_live"
   else
-    say "Browserbase returned no live view link. Open the browser from your Browserbase dashboard."
+    [ -z "$panel_url" ] || say "Use the Browserbase dashboard to find the Control Panel tab."
+    if [ -n "$live" ]; then
+      say "Browserbase live view (keep this link private): $live"
+    elif [ -z "$site" ]; then
+      say "Browserbase returned no live view link. Open the browser from your Browserbase dashboard."
+    fi
   fi
+  [ -z "$site" ] || say "Website live view (keep this link private): $site"
   if [ -n "$cdp" ]; then
-    say "Connect your agent, Playwright or Stagehand to it here (keep it private, it also controls the browser):"
-    say "  $cdp"
+    say "Connect your agent, Playwright or Stagehand using your own Browserbase API key and this session ID:"
+    say "  wss://connect.browserbase.com?apiKey=<BROWSERBASE_API_KEY>&sessionId=$browser_id"
   fi
   say ""
   if [ -t 0 ]; then
