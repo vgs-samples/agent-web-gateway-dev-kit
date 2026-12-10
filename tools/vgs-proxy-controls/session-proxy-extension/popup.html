@@ -10,6 +10,7 @@
 </header>
 <div class="navigation"><nav aria-label="Control panel views"><div class="browser-view-tabs"><button type="button" data-view="controls" aria-pressed="true">Browser Settings</button><button type="button" data-view="recording" aria-pressed="false">Recording</button><button type="button" data-view="diagnostics" aria-pressed="false">Diagnostics</button><button type="button" data-view="settings" aria-pressed="false">Settings</button></div><button type="button" class="gateway-view-tab" data-view="gateway" aria-pressed="false">Agent Web Gateway Config</button></nav></div>
 <p id="error" role="alert" hidden></p>
+<div id="adapt-banner" class="adapt-banner" role="status" aria-live="polite" hidden><div><p id="adapt-banner-text"></p><p id="adapt-banner-result" hidden></p></div><button id="adapt-banner-pause" type="button" class="quiet">Pause</button><button id="adapt-banner-resume" type="button" class="quiet" hidden>Resume</button></div>
 <section id="view-controls" class="workspace" aria-label="Browser Settings">
   <section class="panel session-panel"><div class="section-heading"><h2>Reveal session</h2><button id="refresh-sessions" class="quiet" type="button" disabled>Refresh</button></div>
     <div class="session-details"><div class="session-caption"><span class="detail-label">In this browser</span><span id="session-environment" class="small-label"></span></div><code id="session-id">Loading…</code><span id="session-expiry" class="private-note"></span></div>
@@ -88,6 +89,28 @@
   <div class="test-recording-actions"><button id="start-test" type="submit">Start test</button><button id="stop-test" type="button" class="quiet" disabled>Stop and save HAR</button><button id="refresh-recording" type="button" class="text-button">Refresh status</button></div></form>
   <p id="test-recording-detail" class="private-note" role="status" aria-live="polite"></p><p id="test-recording-error" class="field-error" role="alert" hidden></p><code id="test-recording-path" class="setup-file" hidden></code>
   <p id="test-repair-status" role="status" hidden></p>
+  <div id="follow-mode" hidden><p id="follow-text" class="adapt-indicator"></p>
+    <div class="test-recording-actions"><button id="follow-pause" type="button" class="quiet">Pause watching</button><button id="follow-resume" type="button" class="quiet">Resume watching</button></div></div>
+  <p id="auto-adapt-indicator" class="adapt-indicator" hidden>Automatic adaptation is on. When this recording shows the session’s stand-in card being sent, the helper drafts an adapter, deploys it to Sandbox and selects a fresh session.</p>
+  <section id="adapt-section" class="adapt-section" aria-labelledby="adapt-heading">
+    <h3 id="adapt-heading">Adapt to this checkout</h3>
+    <div id="adapt-auto" role="status" aria-live="polite" hidden></div>
+    <p class="private-note">Profiles the saved recording and drafts an adapter for its card frame. Nothing is sent to VGS until you choose Deploy.</p>
+    <div class="test-recording-actions"><button id="adapt-checkout" type="button" class="quiet" disabled>Adapt to this checkout</button></div>
+    <div id="adapt-result" aria-live="polite" hidden></div>
+    <div id="adapt-deploy" hidden>
+      <label class="adapt-check"><input id="adapt-enable" type="checkbox"> Enable the new bindings now</label>
+      <div class="test-recording-actions"><button id="adapt-deploy-button" type="button">Deploy to Sandbox</button></div>
+    </div>
+    <p id="adapt-deploy-reason" class="private-note" hidden></p>
+    <div id="adapt-pac" class="test-recording-actions" hidden><p id="adapt-pac-text" class="private-note"></p><button id="adapt-use-pac" type="button" class="quiet">Use the session PAC route</button></div>
+    <div id="adapt-deployed" role="status" aria-live="polite" hidden></div>
+    <p id="adapt-error" class="field-error" role="alert" hidden></p>
+  </section>
+  <dialog id="adapt-confirm" aria-labelledby="adapt-confirm-title"><div class="section-heading"><h2 id="adapt-confirm-title">Deploy to Sandbox?</h2></div>
+    <p class="private-note">These are created in the Sandbox tenant, or reused if they already exist. No payment or order is submitted.</p>
+    <ul id="adapt-confirm-list" class="adapt-lines"></ul>
+    <div class="test-recording-actions"><button id="adapt-confirm-deploy" type="button">Deploy</button><button id="adapt-confirm-cancel" type="button" class="quiet">Cancel</button></div></dialog>
   <p class="note">HAR files are saved privately on this computer and can contain checkout details. VGS card-entry and local helper traffic are excluded. New popups need their own test recording.</p>
 </section>
 <section id="view-diagnostics" class="panel secondary-view" aria-label="Diagnostics" hidden><section class="panel certificate-panel"><div class="section-heading"><h2>Session CA certificate</h2><button id="download-session-ca" class="quiet" type="button" disabled>Download CA (.pem)</button></div><p id="certificate-context" class="private-note"></p><p id="certificate-status" role="status" class="private-note"></p><details id="certificate-installation" tabindex="-1"><summary>Install on this machine</summary><p>Download the certificate for the session’s environment. On macOS, open Keychain Access, select the login or System keychain, and import the PEM file. Open the certificate’s Trust section to configure SSL trust for your testing browser.</p><p>Restart the browser after updating certificate trust. A session with a different CA needs a browser configured for that CA.</p><p class="doc-links"><a class="doc-link" href="https://support.apple.com/en-ca/guide/keychain-access/kyca2431/mac" target="_blank" rel="noopener noreferrer">Import a certificate on macOS ↗</a><a class="doc-link" href="https://support.apple.com/en-ca/guide/keychain-access/kyca11871/mac" target="_blank" rel="noopener noreferrer">Configure certificate trust ↗</a></p></details></section><h2>Capture &amp; diagnostics</h2><div class="capture-line"><span class="status-dot"></span><strong id="capture-status">Checking sensitive HAR setting…</strong></div><p id="capture-description" class="intro">CloakBrowser launches with sensitive HAR exports enabled.</p><p class="note">In DevTools → Network, choose <strong>Export HAR (with sensitive data)</strong> to include Cookie, Set-Cookie and Authorization headers. This setting does not start recording. Launcher recordings also embed response bodies.</p>

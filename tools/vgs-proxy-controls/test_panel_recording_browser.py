@@ -37,6 +37,21 @@ class Catalog:
     def listing(self): return {'sessions':[], 'checkedAt':'2026-11-18T00:00:00Z'}
 
 
+class AdaptWorkflow:
+    """Synthetic profile and draft for the panel's Adapt button; nothing leaves this process."""
+    def __init__(self, environment): self.environment = environment
+    def profile(self, capture_id):
+        return {'captureId': capture_id, 'profile': {'version': 1, 'style': 'default-swap', 'confidence': 'high',
+            'page': {'host': 'awg-recording.test'}, 'provider': {'name': None}, 'frames': [],
+            'cardRequests': [{'host': 'awg-recording.test', 'method': 'POST', 'pathPattern': '/echo', 'status': 200,
+                              'fields': [{'role': 'card_number', 'location': 'json', 'path': '$.pan', 'form': 'exact'}]}],
+            'limits': [], 'evidence': []}}
+    def draft(self, capture_id, name=None):
+        return {'captureId': capture_id, 'bundle': {'style': 'default-swap', 'unresolved': [], 'notes': [],
+            'session': {'allowed_hosts': ['awg-recording.test']},
+            'operations': [{'step': 'destination', 'host': 'awg-recording.test', 'action': 'guarded'}]}}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--browser')
@@ -51,7 +66,7 @@ def main():
         with tempfile.TemporaryDirectory(prefix='awg-recording-') as temp, sync_playwright() as p:
             root = Path(temp)
             catalog = Catalog(); catalog.sessions_directory = root/'sessions'
-            server = CatalogServer(None, catalog=catalog, profiles={}, captures_directory=root/'captures')
+            server = CatalogServer(None, catalog=catalog, profiles={}, captures_directory=root/'captures', adapt_workflow=AdaptWorkflow)
             server.recording.repair = lambda cid: {'status':'needs-review', 'message':'Synthetic repair review completed.'}
             extension = root/'extension'
             write_extension(extension, 'https://sandbox.vgsapi.io/reveal-sessions/RSFIXTURE.pac', {},
@@ -91,6 +106,13 @@ def main():
             panel.locator('#stop-test').click()
             expect(panel.locator('#test-recording-state')).to_have_text('HAR saved', timeout=15000)
             expect(panel.locator('#test-repair-status')).to_have_text('Synthetic repair review completed.', timeout=15000)
+            # Adapt to this checkout: review only; this helper was not started with --adapter-deploy.
+            expect(panel.locator('#auto-adapt-indicator')).to_be_hidden()
+            panel.locator('#adapt-checkout').click()
+            expect(panel.locator('#adapt-result')).to_contain_text('posts plain card fields to awg-recording.test', timeout=15000)
+            expect(panel.locator('#adapt-result')).to_contain_text('Destination awg-recording.test (guarded)')
+            expect(panel.locator('#adapt-deploy')).to_be_hidden()
+            expect(panel.locator('#adapt-deploy-reason')).to_contain_text('./awg start --review')
             path = Path(panel.locator('#test-recording-path').inner_text())
             har = json.loads(path.read_text()); entries=har['log']['entries']
             assert any(e['response']['status']==302 for e in entries), 'Initial redirect must be recorded'

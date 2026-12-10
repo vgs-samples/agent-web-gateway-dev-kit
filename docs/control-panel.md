@@ -228,6 +228,129 @@ excluded. Other captured headers and bodies are unredacted and may include check
 details. Panel status never returns them. The HAR shows the browser's requests
 before gateway transformations, not proof that a payment or reveal succeeded.
 
+### Adapt to this checkout
+
+After a recording is saved, **Adapt to this checkout** in the **Recording** tab
+profiles it and drafts an adapter. The profile finds the frame that holds the card
+fields and the requests that carry the session's stand-in card. The panel then
+explains the result in plain words:
+
+- **Plain card fields** posted to a host: no function is needed. The host must be
+  an allowed host of the session.
+- **A card in another shape**, for example spaced digits or JSON inside a field: the
+  drafted function reveals those fields, and the panel lists where they are.
+- **A frame that encrypts the card in the browser**: an encrypt function has to be
+  written for that provider. The panel lists what is left to do and offers no
+  deployment. The assistant connected over [MCP](mcp.md) can finish it.
+- **No card traffic**: type the session's stand-in card into the card form while
+  recording, then try again.
+
+Drafting sends nothing to VGS. The panel also lists what a deployment would create:
+guarded destinations, the function file and its SHA-256, the adapter and each
+binding's host, method and path. Function source, request bodies and stand-in values
+are never shown.
+
+**Deploy to Sandbox** appears only when adaptation is on (the default for
+`./awg start` and `./awg adapt` in Sandbox; `--review` deploys only from this
+button; `./awg start --no-adapt` does not allow it), the environment is Sandbox and
+the draft has no open items. Otherwise the panel says why. A confirmation
+lists exactly what will be created or reused before anything is sent. If the draft
+changes after you reviewed it, for example because the assistant edited it, nothing
+is deployed and the panel asks you to review it again. A draft with edits made
+outside the panel is marked as such. In adapt mode the assistant connected over
+MCP can deploy the drafted adapter, nothing else.
+**Enable the new bindings now** is off by default. The panel never submits a
+payment or an order, and never reloads or retries a merchant request.
+
+When the card goes to its own host, for example a tokenize call on a payments
+host, only that host needs VGS. If the panel is not on the session PAC route, it
+says so next to the result and offers **Use the session PAC route**. The PAC sends
+the card hosts through VGS and the rest of the site directly or through the egress
+proxy. The route changes only when you click it.
+
+A running session keeps its adapter and allowed hosts. After a deployment, create
+a fresh session with the new adapter and the listed hosts in **Create session**,
+then reload the checkout and enter that session's stand-in card. Deployment shows
+that the resources exist in Sandbox, not that the gateway or the merchant accepts
+the card. Test the checkout through the new session before relying on it.
+
+### Automatic adaptation
+
+Automatic adaptation is on by default in Sandbox: a plain `./awg start` runs it,
+with no extra command. To turn it off, start with `./awg start --no-adapt` (or set
+`AWG_ADAPT=off`). `./awg start --review` keeps the recording but deploys only from
+the **Deploy to Sandbox** button. `./awg adapt` is the same as `./awg start`, plus
+the MCP companion for a coding assistant. If the checkout already has an adapter,
+nothing new is deployed.
+
+While it is on, a line above every view of the panel says **Automatic adaptation
+is on: watching this browser for checkouts**, with **Pause** (or **Resume** while
+paused) and the latest result. Anything it deploys goes to the Sandbox tenant;
+nothing is submitted. The **Recording** tab shows the same and more detail.
+
+Results you may see:
+
+- **An adapter that already existed for this checkout is used. Nothing new was
+  deployed.** The tenant already had a matching adapter, and the fresh session uses it.
+- **VGS revealed the card on N request(s) in this session**, or **VGS refused N
+  request(s)**: what the gateway reports for the adapted session after you reload the
+  checkout and enter its stand-in card. A refusal names a problem to check, for
+  example a host the session does not allow.
+- **No reveal in this session yet. New bindings can take up to two minutes to reach
+  the proxy.** Wait, then try the checkout again.
+- **Ready: this checkout already has an adapter.** Good news: nothing needed to change.
+
+No address is needed: from the start, the kit
+records whatever this dedicated browser loads, in every tab and popup, for the
+session selected in the panel. Browse to any checkout and pay with the session's
+stand-in card. The panel tab does not need to be in front: the extension runs
+automatic mode in the background. Selecting another session, by hand or
+automatically, finishes the current recording and starts a new one for that
+session.
+
+Each checkout is judged on its own recording. After a final result, the recording
+is saved, because it held card traffic, so **Adapt to this checkout** and the MCP
+tools can use it, and a new recording starts. A recording that reaches its size
+limit or about ten minutes without card traffic is discarded and replaced:
+recordings without card traffic are never written to disk. One that reaches its
+size limit while waiting for the rest of the card is saved and decided as a
+finished recording. The last final result stays visible after a new recording
+starts.
+
+**Pause watching** stops recording until you choose **Resume watching**; a pause
+lasts across new recordings and extension restarts. A pause also stops an
+automatic check that is running, before its next change in Sandbox. A result that
+completes anyway is shown, but its session is not selected for you. Follow
+recordings do not keep the bodies of images, fonts, media and stylesheets. While watching, the
+single-tab **Start test** is unavailable. Pause first to run one; resume after
+saving it. Follow mode records only this dedicated browser, and only while the
+kit runs with adaptation on (`./awg start` or `./awg adapt` in Sandbox, without
+`--no-adapt` or `--review`).
+
+While a recording
+runs, the helper checks newly finished requests that have a body. When the
+stand-in card appears, it drafts the adapter, deploys it to Sandbox with its
+bindings enabled, and creates a fresh session. If the card number and security
+code travel in separate requests, the panel says it is waiting for the second one
+before adapting. The panel selects that session and
+says which host was adapted. Reload the checkout and enter the new session's
+stand-in card: stand-ins belong to one session. If the adapter was deployed but
+the session could not be created, the panel names the adapter and hosts to choose
+in **Create session**. Automatic mode handles plain and
+revealed card fields only. A frame that encrypts the card is reported with what
+is left to do for the assistant connected over MCP. Nothing is deployed for it.
+
+When the evidence is not clear enough to decide alone, for example when more than
+one host received the card, the request did not come from the card frame or a
+frame related to it (a sibling frame of the same provider, or the page holding the
+provider's frame), or the host is a known analytics or session-replay service,
+nothing is deployed and the panel points to **Adapt to this checkout** for review.
+A deployment attempt that stops is reported and never retried.
+
+An automatic check that fails never stops or changes the recording. Each recording
+is adapted at most once. A repeated check reports that nothing changed. Automatic
+mode is available only in Sandbox and never submits a payment.
+
 To record a selected tab for Claude or another assistant, follow [MCP setup](mcp.md).
 Start the helper with `--enable-mcp` and launch the dedicated browser with local
 debugging. This exposes unredacted captured headers/bodies through explicit MCP
