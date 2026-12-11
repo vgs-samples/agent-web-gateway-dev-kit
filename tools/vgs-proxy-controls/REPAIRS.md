@@ -7,7 +7,21 @@ capture when you explicitly configure MCP access.
 
 Automatic destination repair is unavailable in customer environments. Recording
 a test does not authorize changing destination policies, approving guarded
-hosts, publishing adapters, or retrying a payment.
+hosts, publishing adapters, or retrying a payment. That holds for a helper
+started by `./awg start --no-adapt` (or with `AWG_ADAPT=off`).
+
+The one exception is automatic adaptation, which is on by default in Sandbox.
+Starting the kit with `./awg start` (or `./awg adapt`, which adds the MCP
+companion) in Sandbox is the developer's authorization for Sandbox adapter
+deployment from what is done in that browser: the kit profiles a recording whose
+card frame has no adapter, drafts an adapter, deploys it with its bindings enabled
+(creating guarded destinations, functions, the adapter and its bindings) and
+creates a fresh session, without asking. A checkout an existing adapter already
+covers gets a fresh session with it and nothing deployed. `--review` deploys only
+from the panel's Deploy button or an explicit `adapter_deploy` call. No mode works
+outside Sandbox, changes an existing blocking destination, or authorizes submitting
+or retrying a payment.
+See [Adapt to an unknown checkout frame](../../docs/mcp.md#6-adapt-to-an-unknown-checkout-frame).
 
 ## Investigate and validate a change
 

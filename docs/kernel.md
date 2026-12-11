@@ -39,8 +39,32 @@ Type the session's stand-ins into the payment form, as in any other session. Rea
 | Session details, aliases and route switching | In the panel | In the panel |
 | Creating sessions, adding cards, scopes, gateway views | In the panel | In the panel, through the tunnel |
 | Recording | In the panel | Not verified in a Kernel browser |
+| Automatic adaptation | On in Sandbox | On in Sandbox when the tunnel tools are installed; the browser is restarted on the adapted session. Not verified yet. See [Automatic adaptation](#automatic-adaptation) |
 
 To give the browser an egress proxy, start it with the name of a proxy saved in the Control Panel: `AWG_EGRESS="My proxy" ./awg kernel`. See [Egress proxy](browserbase.md#egress-proxy).
+
+## Card autofill
+
+The Control Panel fills the session's stand-in card number and security code into checkout forms in the Kernel browser. It never submits. If your agent types the card itself, start with `./awg kernel --no-autofill [url]` (or `AWG_AUTOFILL=off`), with or without `--no-adapt`. The default reaches the panel through the local helper: without Kernel's CLI and `websocat` the launcher says it cannot preset it, and you turn autofill off with the panel's toggle.
+
+## Automatic adaptation
+
+In Sandbox, `./awg kernel` adapts checkouts automatically, as `./awg start` does. The local helper attaches a recorder to the Kernel browser. When you reach a checkout whose card fields sit in a payment frame, the helper drafts an adapter, deploys it to your Sandbox tenant, and creates a new session that uses it. The launcher then closes the Kernel browser and starts a new one on that session, at the same starting page, and prints the new live view link and Kernel browser ID. Nothing is submitted. Pause adaptation in the Control Panel.
+
+- `./awg kernel --no-adapt [url]` or `AWG_ADAPT=off ./awg kernel` turns it off for the run. Use it when nothing may change in the tenant.
+- `./awg kernel --review [url]` records and proposes an adapter, but deploys nothing until you approve it in the Control Panel. The browser is not restarted.
+- Options go before the url. Outside Sandbox, nothing is adapted.
+
+Limits:
+
+- The new browser starts empty. The cart, cookies, sign-ins and any agent connected to the old browser are lost, and the live view link and Kernel browser ID change. Connect your agent again with the new details.
+- New bindings can take up to two minutes to take effect: wait until then before entering the card again. The Control Panel shows the reveal count for the session. The restart does not wait for them, so the new browser is often up first; a card entered too soon goes out with its stand-ins unrevealed and is declined.
+- The launcher restarts the browser at most 3 times in a run. After that it says so, and you run `./awg kernel` again to use the newer session.
+- Run from a terminal, the command does not ask Kernel whether the browser is still open (as before automatic adaptation): a browser Kernel closed is noticed only when you press Enter.
+- The recorder is one more DevTools client on the Kernel browser, alongside any agent you connect.
+- Adaptation needs Kernel's CLI and `websocat`, because the recorder runs in the local helper reached through the tunnel. Without them, the launcher says adaptation is off for the run. If Kernel's response has no DevTools address for the recorder, it says adaptation is unavailable for the run and continues without it.
+- The DevTools address (`cdp_ws_url` in Kernel's response) carries an access token and controls the browser. The launcher writes it to a private file (mode 600) in the kit's state folder, never to a command line, the output or the helper log, and removes it when the browser closes.
+- This has not been verified in a Sandbox run with Kernel yet.
 
 ## What Kernel receives
 

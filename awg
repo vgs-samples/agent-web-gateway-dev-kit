@@ -4,12 +4,13 @@
 #   ./awg test                 run the kit's offline tests (no credentials, nothing sent to VGS)
 #   ./awg setup [--organization AC…]  log in and provision Sandbox credentials
 #   ./awg credentials [dev|sandbox|live]  list saved credential files (never their contents)
-#   ./awg session [--text] [hosts]  create a test-card or synthetic text session (hosts: comma-separated)
-#   ./awg start [--text] [url]      one step: session + control panel helper + CloakBrowser
-#   ./awg kernel [url]         session + a Kernel cloud browser routed through it (asks for your Kernel API key once)
+#   ./awg session [--text] [--adapter AD…] [hosts]  create a test-card or synthetic text session (hosts: comma-separated; --adapter: the adapter it runs)
+#   ./awg start [--text] [--no-adapt | --review] [--no-autofill] [url]  session + control panel helper + CloakBrowser; in Sandbox it adapts checkouts automatically (--no-adapt: off); the panel fills the stand-in card (--no-autofill: off)
+#   ./awg adapt [--review] [--no-autofill] [url]    ./awg start plus the assistant's MCP companion, for checkouts automatic adaptation cannot finish (--review: draft only)
+#   ./awg kernel [--no-adapt | --review] [--no-autofill] [url]  session + a Kernel cloud browser routed through it (asks for your Kernel API key once)
 #   ./awg <provider>-login     save or replace an API key: kernel-login, browser-use-login, browserbase-login
-#   ./awg browser-use [--text] [url]  ./awg start, plus a local Chrome DevTools address (--cloud: their cloud browser; asks for your API key once)
-#   ./awg browserbase [url]    session + a Browserbase cloud browser routed through it (asks for your Browserbase API key once)
+#   ./awg browser-use [--text] [url]  ./awg start, plus a local Chrome DevTools address (--cloud: their cloud browser; asks for your API key once); no card autofill unless AWG_AUTOFILL=on
+#   ./awg browserbase [--no-adapt | --review] [--no-autofill] [url]  session + a Browserbase cloud browser routed through it (asks for your Browserbase API key once)
 #   ./awg panel [options]      start only the control panel helper (options of start-proxy-controls.py)
 #   ./awg browser [options]    open only CloakBrowser with the control panel (--session FILE [url])
 #   ./awg cloak-login          save your CloakBrowser license key (once)
@@ -42,6 +43,28 @@ LATEST_TEXT="$STATE_DIR/latest-text-session"
 EGRESS_FILE="$STATE_DIR/.proxy-controls-egress.json"
 HELPER_LOG="$STATE_DIR/helper.log"
 PROFILE_DIR="$STATE_DIR/cloak-profile"
+# Set only by ./awg adapt, never from the environment: they add MCP and gateway-write options to the helper.
+HELPER_UV=(); HELPER_ARGS=(); ADAPT_REVIEW=""; ADAPT_MCP_CONFIG=""; ADAPT_MCP_DIR=""
+# Card autofill: the Control Panel fills the session's stand-in card into checkout forms (it never submits).
+# On by default; ./awg browser-use sets the default to off, --no-autofill turns it off, AWG_AUTOFILL=off|on
+# overrides the default. Set here, never from the environment.
+AUTOFILL_OPTION=""; AUTOFILL_DEFAULT=on
+
+# Returns 0 when the panel should not fill the card for this run. --no-autofill wins over AWG_AUTOFILL.
+autofill_off() {
+  [ -z "$AUTOFILL_OPTION" ] || return 0
+  case "${AWG_AUTOFILL:-$AUTOFILL_DEFAULT}" in
+    off|OFF|Off|0|no|false) return 0 ;;
+    on|ON|On|1|yes|true) return 1 ;;
+    *) fail "AWG_AUTOFILL must be on or off." ;;
+  esac
+}
+
+autofill_line() {  # autofill_line [--text]
+  if [ "${1:-}" != --text ] && ! autofill_off; then
+    say "Card autofill: the Control Panel fills this session's stand-in card into checkout forms; it never submits. --no-autofill turns it off."
+  fi
+}
 
 API="https://sandbox.vgsapi.$DOMAIN"
 [ "$ENVIRONMENT" != live ] || API="https://vgsapi.com"
@@ -335,8 +358,20 @@ text_session_parts() {  # text_session_parts <token> <tenant>
 }
 
 cmd_session() {
-  local mode="" pointer="$LATEST" parts
-  if [ "${1:-}" = --text ]; then mode=--text; pointer="$LATEST_TEXT"; shift; fi
+  local mode="" pointer="$LATEST" parts adapter=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --text) mode=--text; pointer="$LATEST_TEXT"; shift ;;
+      # --adapter names the adapter the new session runs (automatic adaptation passes the one it deployed).
+      --adapter) [ "$#" -ge 2 ] || fail "--adapter needs an adapter ID (AD…)."
+                 [[ "$2" =~ ^AD[A-Za-z0-9]+$ ]] || fail "--adapter needs an adapter ID that begins with AD."
+                 adapter="$2"; shift 2 ;;
+      --*) fail "unknown option for session: $1" ;;
+      *) break ;;
+    esac
+  done
+  [ -z "$adapter" ] || [ "$mode" != --text ] || fail "--adapter is for card sessions; a --text session cannot use one."
+  [ "$#" -le 1 ] || fail "options go before the hosts: ./awg session [--text] [--adapter AD…] [hosts]. Unexpected: ${2}"
   local hosts="${1:-}" token tenant request response code id file
   for tool in curl jq; do have "$tool" || fail "$tool is required. Install it with your package manager (macOS: brew install $tool)."; done
   need_credentials
@@ -385,11 +420,12 @@ cmd_session() {
 
   # The request can hold the egress proxy's password, so it goes to curl as a private file.
   request=$(mktemp "$SESSIONS_DIR/new.XXXXXX")
-  printf '%s\n' "$parts" | jq --arg hosts "$hosts" --arg egress "${AWG_EGRESS:-}" \
+  printf '%s\n' "$parts" | jq --arg hosts "$hosts" --arg egress "${AWG_EGRESS:-}" --arg adapter "$adapter" \
     --slurpfile saved "$([ -n "${AWG_EGRESS:-}" ] && printf '%s' "$EGRESS_FILE" || printf /dev/null)" '
     ([$saved[0].profiles[]? | select((.name | ascii_downcase) == ($egress | ascii_downcase))][0].proxy) as $proxy
     | {data: {type: "reveal-sessions", attributes:
         (. + (if $hosts == "" then {} else {allowed_hosts: ($hosts | split(","))} end)
+         + (if $adapter == "" then {} else {adapter: $adapter} end)
          + (if $proxy then {egress_proxy_settings: $proxy} else {} end))}}' > "$request"
   response=$(mktemp "$SESSIONS_DIR/new.XXXXXX")
   code=$(curl -sS -o "$response" -w '%{http_code}' "$API/reveal-sessions" \
@@ -455,15 +491,85 @@ close_earlier_browser() {
   fail "that browser did not close. Quit it yourself, then run ./awg start again."
 }
 
+# A free local port for the recorder's DevTools address (Bash 3.2: no python, no /dev/urandom tricks).
+free_local_port() {
+  local port
+  for _ in $(seq 1 50); do
+    port=$(( 20000 + (RANDOM * 32768 + RANDOM) % 40000 ))
+    (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null || { printf '%s' "$port"; return 0; }
+  done
+  return 1
+}
+
+port_in_use() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+
+# Automatic adaptation is part of a normal Sandbox start: the browser is watched for checkouts, and a checkout
+# with card traffic and no adapter gets one deployed to this Sandbox tenant and a fresh session, without asking.
+# Running ./awg start in Sandbox is that authorization. --no-adapt (or AWG_ADAPT=off) turns it off; --review
+# keeps the recorder but deploys nothing without the panel's Deploy button. --text sessions have no card.
 cmd_start() {
-  local mode=""
-  if [ "${1:-}" = --text ]; then mode=--text; shift; fi
+  local mode="" adapt_off="" adapting="" cdp_quiet="" by_tool=""
+  case "${AWG_ADAPT:-}" in off|OFF|Off|0|no|false) adapt_off=1 ;; esac
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --help|-h) say "Usage: ./awg start [--text] [--no-adapt | --review] [--no-autofill] [url]
+Create or reuse a session, start the Control Panel helper and open CloakBrowser (url opens the first tab).
+In Sandbox, automatic adaptation is on: this browser is watched for checkouts, and a checkout with card
+traffic that has no adapter gets one deployed to this Sandbox tenant and a fresh session, without asking.
+Reload the checkout through that session and enter the card again. Nothing is submitted for you.
+The recorder uses a local Chrome DevTools port (AWG_CDP_PORT, or a free one). Pause in the Control Panel.
+--no-adapt  plain start: no recorder, no DevTools port, nothing deployed (AWG_ADAPT=off does the same).
+--review    recorder available; recordings are drafted and deployed only with the panel's Deploy button.
+--text      a synthetic text session for browsing tests; no card, so no adaptation and no autofill.
+--no-autofill  the Control Panel does not fill the stand-in card into checkout forms (AWG_AUTOFILL=off does
+            the same; the panel's toggle still can). Autofill never submits. Use it when your agent types the card."; return ;;
+      --text) mode=--text; shift ;;
+      --no-adapt) adapt_off=1; shift ;;
+      --no-autofill) AUTOFILL_OPTION=off; shift ;;
+      --review) ADAPT_REVIEW=1; shift ;;
+      --*) fail "unknown option for start: $1" ;;
+      *) break ;;
+    esac
+  done
+  [ -z "$ADAPT_REVIEW" ] || [ -z "$adapt_off" ] || fail "--review and --no-adapt (or AWG_ADAPT=off) cannot be combined."
+  if [ -z "$adapt_off" ] && [ "$mode" != --text ]; then
+    case "$ENVIRONMENT" in sandbox|dev) adapting=1 ;; esac
+  fi
+  [ -z "$ADAPT_MCP_CONFIG" ] || [ -n "$adapting" ] || fail "./awg adapt needs adaptation on: unset AWG_ADAPT and do not combine it with --text."
   local url="${1:-}" host="" session helper_pid extension
+  [ "$#" -le 1 ] || fail "options go before the url: ./awg start [--text] [--no-adapt | --review] [--no-autofill] [url]"
+  autofill_off || true  # An invalid AWG_AUTOFILL stops here, before anything is created.
   for tool in curl jq openssl; do have "$tool" || fail "$tool is required. Install it with your package manager (macOS: brew install $tool)."; done
   need_uv
   ensure_credentials
   need_cloak_license
   close_earlier_browser
+  if [ -n "$adapting" ]; then
+    # The recorder watches through a local DevTools port. Without AWG_CDP_PORT pick a free one for this run.
+    if [ -z "${AWG_CDP_PORT:-}" ]; then
+      AWG_CDP_PORT=$(free_local_port) || fail "no free local port for the recorder; set AWG_CDP_PORT to a free port."
+      [ -n "$ADAPT_MCP_CONFIG" ] || cdp_quiet=1  # The recorder's port, not an address for an agent.
+    fi
+    [[ "$AWG_CDP_PORT" =~ ^[0-9]+$ ]] || fail "AWG_CDP_PORT must be a port number."
+    # If another browser already holds the port, the recorder and MCP would attach to that browser (possibly
+    # someone's signed-in Chrome): stop before anything is created.
+    ! port_in_use "$AWG_CDP_PORT" || fail "port $AWG_CDP_PORT is in use; close the other browser or set AWG_CDP_PORT to a free port."
+    local browser_url="http://127.0.0.1:$AWG_CDP_PORT"
+    if [ -n "$ADAPT_MCP_CONFIG" ]; then
+      # ./awg adapt: the assistant's MCP companion too. No --mcp-write: its adapter tools follow the switches below.
+      HELPER_UV=(--with-requirements "$PANEL_DIR/requirements-mcp.txt")
+      HELPER_ARGS=(--enable-mcp --mcp-directory "$ADAPT_MCP_DIR" --mcp-browser-url "$browser_url")
+    else
+      HELPER_UV=(--with-requirements "$PANEL_DIR/requirements-recording.txt")
+      HELPER_ARGS=()
+    fi
+    # --kit-wrapper: the helper creates the fresh session for a deployed adapter through ./awg session --adapter.
+    HELPER_ARGS+=(--recording-browser-url "$browser_url" --adapter-deploy --kit-wrapper "$KIT_DIR/awg")
+    # Follow mode: with or without a url, every tab, popup and navigation of the kit browser is watched.
+    [ -n "$ADAPT_REVIEW" ] || HELPER_ARGS+=(--auto-adapt --auto-follow)
+  fi
+  # Autofill does not depend on adaptation. A text session has no card to fill.
+  if [ "$mode" = --text ] || autofill_off; then HELPER_ARGS+=(--no-card-autofill); fi
   [ -z "$url" ] || host=$(printf '%s' "$url" | sed -E 's#^[a-z]+://##; s#[/:?].*$##')
   session=$(latest_session "$mode")
   if session_alive "$session" && { [ -z "$host" ] || jq -e --arg h "$host" '(.data.attributes.allowed_hosts // []) | index($h)' "$session" >/dev/null; }; then
@@ -484,9 +590,11 @@ cmd_start() {
   extension="$STATE_DIR/panel-extension/$(date +%s)-$$"
   mkdir -p "$STATE_DIR/panel-extension"
   chmod 700 "$STATE_DIR/panel-extension"
-  PYTHONDONTWRITEBYTECODE=1 uv run --quiet --no-project --python "$PYTHON_VERSION" \
+  # ./awg adapt adds the MCP packages and options; Bash 3.2 needs the +"..." form for empty arrays under set -u.
+  PYTHONDONTWRITEBYTECODE=1 uv run --quiet --no-project --python "$PYTHON_VERSION" ${HELPER_UV[@]+"${HELPER_UV[@]}"} \
     python "$PANEL_DIR/start-proxy-controls.py" --session "$session" --output "$extension" \
-    --environment "$ENVIRONMENT" --credentials-file "$CREDENTIALS" --sessions-dir "$SESSIONS_DIR" --exit-with-pid "$$" > "$HELPER_LOG" 2>&1 &
+    --environment "$ENVIRONMENT" --credentials-file "$CREDENTIALS" --sessions-dir "$SESSIONS_DIR" --exit-with-pid "$$" \
+    ${HELPER_ARGS[@]+"${HELPER_ARGS[@]}"} > "$HELPER_LOG" 2>&1 &
   helper_pid=$!
   # Capture the PID now: EXIT runs after this function's locals leave scope. uv runs the helper as
   # a child, so stop that too; --exit-with-pid covers the case where this script is killed outright.
@@ -498,10 +606,188 @@ cmd_start() {
   done
   grep -q 'Proxy controls are ready' "$HELPER_LOG" || { fail "the control panel helper did not become ready in 30 seconds. Inspect $HELPER_LOG locally."; }
   say "Helper is running. Opening CloakBrowser..."
+  if [ -n "$adapting" ]; then
+    if [ -n "$ADAPT_REVIEW" ]; then
+      # Bash 3.2 misreads an apostrophe inside ${VAR:+…} within double quotes: keep the phrase in a variable.
+      [ -z "$ADAPT_MCP_CONFIG" ] || by_tool=" or the assistant's adapter_deploy tool"
+      say "Adaptation: review. Recordings are drafted; adapters are deployed to this Sandbox tenant only from the panel's Deploy button$by_tool."
+    else
+      say "Automatic adaptation: this browser is watched for checkouts; a checkout with card traffic that has no adapter gets one deployed to this Sandbox tenant and a fresh session, without asking. Pause in the Control Panel; ./awg start --no-adapt turns it off. Nothing is submitted."
+    fi
+  fi
+  autofill_line "$mode"
+  if [ -n "$ADAPT_MCP_CONFIG" ]; then
+    say "MCP client configuration: $ADAPT_MCP_CONFIG"
+    say "Add it to your coding agent's MCP settings. Chrome DevTools: http://127.0.0.1:$AWG_CDP_PORT."
+  fi
   say ""
-  # AWG_CDP_PORT also opens Chrome DevTools on that local port, for an agent framework (see ./awg browser-use).
+  # AWG_CDP_PORT also opens Chrome DevTools on that local port, for an agent framework (see ./awg browser-use)
+  # and for the recorder; a port picked only for the recorder is not announced as an agent address.
   cmd_browser --profile "$PROFILE_DIR" --extension "$extension" --session "$session" \
-    ${AWG_CDP_PORT:+--cdp-port "$AWG_CDP_PORT"} ${url:+"$url"}
+    ${AWG_CDP_PORT:+--cdp-port "$AWG_CDP_PORT"} ${cdp_quiet:+--cdp-quiet} ${url:+"$url"}
+}
+
+# ./awg start in adapt mode. Running this command is the developer's authorization for Sandbox adapter
+# deployment from recordings: by default a recording whose card frame has no adapter is profiled, an
+# adapter is drafted and deployed with its bindings enabled, and a fresh session is created, with no prompt.
+# --review drops only the automatic step: deployment then happens on the panel's Deploy button or an
+# explicit adapter_deploy call. MCP is on, with Chrome DevTools on a local port for capture and recording.
+cmd_adapt() {
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --help|-h) say "Usage: ./awg adapt [--review] [--no-autofill] [url]
+./awg start, plus the assistant's MCP companion (docs/mcp.md), for checkouts automatic adaptation cannot finish
+alone, such as a payment frame that encrypts the card in the browser. Sandbox only.
+Automatic adaptation works as in ./awg start: no address is required, the browser is watched for checkouts,
+and a checkout with card traffic that has no adapter gets one deployed and a fresh session, without asking.
+--review  records only what you start in the panel and only drafts; deploy from the Control Panel's Deploy
+          button or with the assistant's adapter_deploy tool.
+The MCP companion uses the recorder's Chrome DevTools port (AWG_CDP_PORT, or a free one, printed at launch).
+Its adapter tools follow the mode; it gets no other gateway write access.
+--no-autofill  the Control Panel does not fill the stand-in card into checkout forms (AWG_AUTOFILL=off)."; return ;;
+      --review) ADAPT_REVIEW=1; shift ;;
+      --no-autofill) AUTOFILL_OPTION=off; shift ;;
+      --*) fail "unknown option for adapt: $1" ;;
+      *) break ;;
+    esac
+  done
+  # Before anything is created: adapt mode deploys to the tenant, so it never runs outside Sandbox.
+  case "$ENVIRONMENT" in
+    sandbox|dev) ;;
+    *) fail "./awg adapt runs only in Sandbox." ;;
+  esac
+  ADAPT_MCP_DIR="$STATE_DIR/mcp"
+  mkdir -p "$ADAPT_MCP_DIR"
+  chmod 700 "$STATE_DIR" "$ADAPT_MCP_DIR"
+  ADAPT_MCP_CONFIG="$ADAPT_MCP_DIR/mcp-client.json"
+  cmd_start "$@"
+}
+
+# ---------------------------------------------------------------- automatic adaptation in cloud browsers
+#
+# ./awg kernel and ./awg browserbase adapt like ./awg start: in Sandbox, unless --no-adapt or AWG_ADAPT=off.
+# The local helper's recorder attaches to the cloud browser through its DevTools address, which the launcher
+# keeps in a private file (--recording-connect-file). A cloud browser's route is fixed when it is created, so
+# when the helper reports an adapted session (AWG_ADAPTED_SESSION=RS… on its own line) the launcher removes
+# what it registered and starts the browser again on that session, at most 3 times per command.
+
+CLOUD_HELP=""; CLOUD_URL=""; CLOUD_ADAPT=""; CLOUD_REVIEW=""; CLOUD_CONNECT=""; CLOUD_RELAUNCH=""
+CLOUD_SESSION=""; CLOUD_NEXT=""; CLOUD_SEEN=""; CLOUD_RESTARTS=0
+CLOUD_UV=(); CLOUD_ARGS=()
+CLOUD_MAX_RESTARTS=3
+
+cloud_options() {  # cloud_options <command> <usage text> [arguments]; sets CLOUD_URL, CLOUD_ADAPT, CLOUD_REVIEW, CLOUD_HELP
+  local command="$1" usage="$2" off=""
+  shift 2
+  case "${AWG_ADAPT:-}" in off|OFF|Off|0|no|false) off=1 ;; esac
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --help|-h) say "$usage"; CLOUD_HELP=1; return 0 ;;
+      --no-adapt) off=1; shift ;;
+      --review) CLOUD_REVIEW=1; shift ;;
+      --no-autofill) AUTOFILL_OPTION=off; shift ;;
+      --*) fail "unknown option for $command: $1" ;;
+      *) break ;;
+    esac
+  done
+  [ "$#" -le 1 ] || fail "options go before the url: ./awg $command [--no-adapt | --review] [--no-autofill] [url]"
+  autofill_off || true  # An invalid AWG_AUTOFILL stops here, before anything is created.
+  [ -z "$CLOUD_REVIEW" ] || [ -z "$off" ] || fail "--review and --no-adapt (or AWG_ADAPT=off) cannot be combined."
+  CLOUD_URL="${1:-}"
+  if [ -z "$off" ]; then
+    case "$ENVIRONMENT" in sandbox|dev) CLOUD_ADAPT=1 ;; esac
+  fi
+}
+
+cloud_adapt_args() {  # cloud_adapt_args <provider>; sets CLOUD_UV, CLOUD_ARGS and CLOUD_CONNECT for this launch
+  CLOUD_UV=(); CLOUD_ARGS=()
+  # Autofill does not depend on adaptation.
+  if autofill_off; then CLOUD_ARGS=(--no-card-autofill); fi
+  [ -n "$CLOUD_ADAPT" ] || return 0
+  CLOUD_CONNECT="$STATE_DIR/$1-connect.$$"
+  rm -f "$CLOUD_CONNECT" "$CLOUD_CONNECT.tmp"
+  CLOUD_UV=(--with-requirements "$PANEL_DIR/requirements-recording.txt")
+  CLOUD_ARGS+=(--recording-connect-file "$CLOUD_CONNECT" --adapter-deploy --kit-wrapper "$KIT_DIR/awg")
+  [ -n "$CLOUD_REVIEW" ] || CLOUD_ARGS+=(--auto-adapt --auto-follow --adapt-relaunch)
+}
+
+# Writes the cloud browser's DevTools address into the private connect file, straight from the provider's
+# answer. The address controls the browser: it never goes on a command line, into output or into a log.
+cloud_connect_file() {  # cloud_connect_file <response file> <jq expression for the address>
+  [ -n "$CLOUD_CONNECT" ] || return 0
+  if jq -er "$2 | strings | select(length > 0)" "$1" > "$CLOUD_CONNECT.tmp" 2>/dev/null; then
+    chmod 600 "$CLOUD_CONNECT.tmp"
+    mv "$CLOUD_CONNECT.tmp" "$CLOUD_CONNECT"
+    [ -n "$CLOUD_REVIEW" ] || CLOUD_RELAUNCH=1
+  else
+    rm -f "$CLOUD_CONNECT.tmp"
+    say "Automatic adaptation is unavailable for this run: the provider returned no DevTools address for the recorder."
+  fi
+}
+
+# Newly enabled bindings can take up to about two minutes to reach the proxy; the restart does not wait for them.
+cloud_bindings_line() {
+  say "New bindings can take up to two minutes to take effect: wait until then before entering the card again. The Control Panel shows the reveal count for the session."
+}
+
+cloud_adapt_line() {  # cloud_adapt_line <provider>
+  if [ -n "$CLOUD_RELAUNCH" ]; then
+    say "Automatic adaptation: this browser is watched for checkouts; a checkout with card traffic that has no adapter gets one deployed to this Sandbox tenant and a fresh session, and the $1 browser is then restarted on that session. Pause in the Control Panel; --no-adapt turns it off. Nothing is submitted."
+  elif [ -n "$CLOUD_CONNECT" ] && [ -f "$CLOUD_CONNECT" ]; then
+    say "Adaptation: review. Recordings are drafted; adapters are deployed to this Sandbox tenant only from the panel's Deploy button."
+  fi
+}
+
+# A new AWG_ADAPTED_SESSION=RS… line from the helper, for a saved, active session other than the current one.
+cloud_check_marker() {  # sets CLOUD_NEXT; returns 0 when there is one
+  local id file
+  id=$(grep -E '^AWG_ADAPTED_SESSION=RS[A-Za-z0-9]+$' "$HELPER_LOG" 2>/dev/null | tail -1 | cut -d= -f2 || true)
+  [ -n "$id" ] && [ "$id" != "$CLOUD_SEEN" ] || return 1
+  CLOUD_SEEN="$id"
+  file="$SESSIONS_DIR/$id.json"
+  if [ ! -f "$file" ] || ! session_alive "$file"; then
+    say "Ignoring the adapted session $id: it is not saved on this machine or no longer active."
+    return 1
+  fi
+  [ "$file" != "$CLOUD_SESSION" ] || return 1
+  CLOUD_NEXT="$file"
+}
+
+# Waits until Enter, end of input or the browser closing (returns 0), or a new adapted session (returns 2).
+cloud_wait() {  # cloud_wait <poll function> <prompt>
+  local poll="$1" started tick=0 every interval="${AWG_CLOUD_WAIT:-5}" warned=""
+  [[ "$interval" =~ ^[0-9]+$ ]] && [ "$interval" -ge 1 ] || interval=5  # read -t takes whole seconds in Bash 3.2.
+  # In a terminal a timeout is told from end of input by the time read took (see below), which needs 3 or more.
+  if [ -t 0 ] && [ "$interval" -lt 3 ]; then interval=3; fi
+  every="${AWG_CLOUD_POLL:-30}"  # The provider is asked about every 30 seconds, as before.
+  [[ "$every" =~ ^[0-9]+$ ]] || every=30
+  every=$((every / interval))
+  [ "$every" -ge 1 ] || every=1
+  [ ! -t 0 ] || printf '%s' "$2"
+  while true; do
+    if [ -t 0 ]; then
+      # Bash 4 and later return more than 128 on a timeout, Bash 3.2 returns 1, the same as end of input.
+      # So: success is Enter; a failure well before the interval is end of input (Ctrl-D, a closed terminal);
+      # otherwise it timed out. SECONDS counts whole seconds of the wall clock, which can read a little behind
+      # the timer that ends read -t, so an N-second timeout may show N-1: anything from N-1 up is a timeout.
+      # An immediate end of input shows 0 or 1, below N-1 because N is at least 3.
+      started=$SECONDS
+      if read -r -t "$interval" _; then return 0; fi
+      [ $((SECONDS - started)) -ge $((interval - 1)) ] || return 0
+    else
+      if [ $((tick % every)) -eq 0 ]; then "$poll" || return 0; fi
+      tick=$((tick + 1))
+    fi
+    if cloud_check_marker; then
+      if [ "$CLOUD_RESTARTS" -lt "$CLOUD_MAX_RESTARTS" ]; then
+        say ""
+        return 2
+      fi
+      [ -n "$warned" ] || say "The checkout was adapted again (session $(basename "$CLOUD_NEXT" .json)), but this command already restarted the browser $CLOUD_MAX_RESTARTS times. Run it again to use that session."
+      warned=1
+    fi
+    [ -t 0 ] || sleep "$interval"
+  done
 }
 
 # ---------------------------------------------------------------- Kernel cloud browser
@@ -593,6 +879,7 @@ kernel_cleanup() {
   [ -z "$KERNEL_PROXY" ] || kernel_call DELETE "/proxies/$KERNEL_PROXY"
   [ -z "$KERNEL_BODY" ] || rm -f "$KERNEL_BODY"
   [ -z "$KERNEL_ZIP" ] || rm -f "$KERNEL_ZIP"
+  [ -z "$CLOUD_CONNECT" ] || rm -f "$CLOUD_CONNECT" "$CLOUD_CONNECT.tmp"
 }
 
 kernel_refused() {  # kernel_refused <what was attempted>
@@ -605,20 +892,82 @@ kernel_refused() {  # kernel_refused <what was attempted>
 # Kernel (kernel.sh) runs the browser in its cloud. The reveal session's proxy and certificate are
 # registered there as a custom proxy, so the browser's traffic passes through the same session.
 cmd_kernel() {
-  local url="${1:-}" host="" session body proxy_id browser_id live extension_id="" helper_port=""
+  cloud_options kernel "Usage: ./awg kernel [--no-adapt | --review] [--no-autofill] [url]
+Start a Kernel cloud browser on a reveal session, with the Control Panel open in a tab.
+The first run asks for your Kernel API key and saves it. Kernel's CLI and websocat give the full panel.
+In Sandbox, automatic adaptation is on: a checkout with card traffic that has no adapter gets one deployed to
+this Sandbox tenant and a fresh session, and the Kernel browser is restarted on that session (its cart,
+cookies and agent connections are lost; the live link and Kernel session change). At most 3 restarts.
+--no-adapt  no recorder, nothing deployed (AWG_ADAPT=off does the same).
+--review    recordings are drafted; deploy only with the panel's Deploy button; no restart.
+--no-autofill  the Control Panel does not fill the stand-in card into checkout forms (AWG_AUTOFILL=off does
+            the same; it needs the local helper). Autofill never submits. Use it when your agent types the card." "$@"
+  [ -z "$CLOUD_HELP" ] || return 0
+  local url="$CLOUD_URL" next="" rc
   for tool in curl jq; do have "$tool" || fail "$tool is required. Install it with your package manager (macOS: brew install $tool)."; done
   need_kernel_key
   need_uv
   ensure_credentials
-  [ -z "$url" ] || host=$(printf '%s' "$url" | sed -E 's#^[a-z]+://##; s#[/:?].*$##')
-  session=$(latest_session)
-  if session_alive "$session" && { [ -z "$host" ] || jq -e --arg h "$host" '(.data.attributes.allowed_hosts // []) | index($h)' "$session" >/dev/null; }; then
-    say "Using the current session: $(basename "$session" .json)"
-  else
-    say "Creating a reveal session${host:+ for $host}..."
-    cmd_session "$host"
-    session=$(latest_session)
+  # The proxy entry, the panel and the connect file hold this session's credentials: removed on the way out.
+  trap kernel_cleanup EXIT
+  while true; do
+    kernel_launch "$url" "$next"
+    [ -z "$next" ] || cloud_bindings_line
+    rc=0; kernel_wait || rc=$?
+    [ "$rc" = 2 ] || break
+    CLOUD_RESTARTS=$((CLOUD_RESTARTS + 1))
+    say ""
+    say "The checkout was adapted. Restarting the Kernel browser on session $(basename "$CLOUD_NEXT" .json) (restart $CLOUD_RESTARTS of 3)..."
+    kernel_cleanup
+    kernel_reset
+    next="$CLOUD_NEXT"
+  done
+  say "Closing the Kernel browser and removing what was registered..."
+}
+
+kernel_reset() {
+  KERNEL_BROWSER=""; KERNEL_PROXY=""; KERNEL_EXTENSION=""; KERNEL_ZIP=""
+  KERNEL_HELPER=""; KERNEL_TUNNEL=""; KERNEL_PANEL_DIR=""; KERNEL_BODY=""
+  CLOUD_CONNECT=""; CLOUD_RELAUNCH=""
+}
+
+kernel_poll() { kernel_call GET "/browsers/$KERNEL_BROWSER"; [ "$KERNEL_CODE" = 200 ]; }
+
+# Waits until Enter, the browser closes or the command is stopped (returns 0), or, in automatic adaptation
+# with relaunch, until the helper reports an adapted session (returns 2, CLOUD_NEXT set).
+kernel_wait() {
+  if [ -n "$CLOUD_RELAUNCH" ]; then
+    [ -t 0 ] || say "This command runs until the Kernel browser closes (30 minutes idle) or it is stopped."
+    cloud_wait kernel_poll "Press Enter to close the Kernel browser and remove what was registered. "
+    return
   fi
+  if [ -t 0 ]; then
+    read -r -p "Press Enter to close the Kernel browser and remove what was registered. " _ || true
+  else
+    say "This command runs until the Kernel browser closes (30 minutes idle) or it is stopped."
+    while kernel_call GET "/browsers/$KERNEL_BROWSER"; [ "$KERNEL_CODE" = 200 ]; do sleep 30; done
+  fi
+}
+
+# One Kernel browser on one session: the session chosen as before, or `next` (an adapted session file).
+kernel_launch() {  # kernel_launch <url> <adapted session file or empty>
+  local url="$1" host="" session body proxy_id browser_id live extension_id="" helper_port=""
+  CLOUD_RELAUNCH=""; CLOUD_UV=(); CLOUD_ARGS=()
+  [ -z "$url" ] || host=$(printf '%s' "$url" | sed -E 's#^[a-z]+://##; s#[/:?].*$##')
+  if [ -n "$2" ]; then
+    session="$2"  # Adapted for this checkout: used as it is, without the allowed-hosts reuse test.
+    say "Using the adapted session: $(basename "$session" .json)"
+  else
+    session=$(latest_session)
+    if session_alive "$session" && { [ -z "$host" ] || jq -e --arg h "$host" '(.data.attributes.allowed_hosts // []) | index($h)' "$session" >/dev/null; }; then
+      say "Using the current session: $(basename "$session" .json)"
+    else
+      say "Creating a reveal session${host:+ for $host}..."
+      cmd_session "$host"
+      session=$(latest_session)
+    fi
+  fi
+  CLOUD_SESSION="$session"
 
   body=$(jq --arg name "awg-$(basename "$session" .json)-$(date +%s)" '
     def unpct: gsub("%(?<h>[0-9A-Fa-f]{2})"; (.h | ascii_downcase | explode
@@ -632,8 +981,6 @@ cmd_kernel() {
 
   say ""
   say "Registering the session with Kernel as a custom proxy..."
-  # The proxy entry and the panel hold this session's credentials, so everything is removed on the way out.
-  trap kernel_cleanup EXIT
   kernel_call POST /proxies "$body"
   [ "$KERNEL_CODE" = 201 ] || [ "$KERNEL_CODE" = 200 ] || kernel_refused "Kernel did not create the proxy."
   proxy_id=$(jq -r '.id // empty' "$KERNEL_BODY")
@@ -644,15 +991,17 @@ cmd_kernel() {
   # this machine. Kernel's SSH tunnel lets the cloud browser reach it, so nothing secret is uploaded.
   KERNEL_ZIP="$STATE_DIR/kernel-panel.$$.zip"
   if kernel_tunnel_tools; then
+    cloud_adapt_args kernel
     say "Starting the control panel helper on this machine..."
     : > "$HELPER_LOG"
     rm -rf "$STATE_DIR/panel-extension"
     KERNEL_PANEL_DIR="$STATE_DIR/panel-extension/$(date +%s)-$$"
     mkdir -p "$STATE_DIR/panel-extension"
     chmod 700 "$STATE_DIR/panel-extension"
-    PYTHONDONTWRITEBYTECODE=1 uv run --quiet --no-project --python "$PYTHON_VERSION" \
+    PYTHONDONTWRITEBYTECODE=1 uv run --quiet --no-project --python "$PYTHON_VERSION" ${CLOUD_UV[@]+"${CLOUD_UV[@]}"} \
       python "$PANEL_DIR/start-proxy-controls.py" --session "$session" --output "$KERNEL_PANEL_DIR" \
-      --environment "$ENVIRONMENT" --credentials-file "$CREDENTIALS" --sessions-dir "$SESSIONS_DIR" --exit-with-pid "$$" > "$HELPER_LOG" 2>&1 &
+      --environment "$ENVIRONMENT" --credentials-file "$CREDENTIALS" --sessions-dir "$SESSIONS_DIR" --exit-with-pid "$$" \
+      ${CLOUD_ARGS[@]+"${CLOUD_ARGS[@]}"} > "$HELPER_LOG" 2>&1 &
     KERNEL_HELPER=$!
     for _ in $(seq 1 60); do
       grep -q 'Proxy controls are ready' "$HELPER_LOG" 2>/dev/null && break
@@ -663,6 +1012,11 @@ cmd_kernel() {
     if [ -z "$helper_port" ]; then
       say "The local helper did not start (see $HELPER_LOG). Loading the panel without it."
     fi
+  else
+    # Without the tunnel the panel cannot reach a local helper, so none is started: nothing to adapt with.
+    [ -z "$CLOUD_ADAPT" ] || say "Automatic adaptation is off for this run: it needs Kernel's CLI and websocat for the tunnel to the local helper."
+    # The autofill default reaches the panel through the helper; without it the panel's own toggle decides.
+    ! autofill_off || say "Card autofill cannot be preset without the local helper: turn it off with the Control Panel's toggle."
   fi
 
   say "Uploading the Control Panel to Kernel..."
@@ -695,6 +1049,10 @@ cmd_kernel() {
   live=$(jq -r '.browser_live_view_url // empty' "$KERNEL_BODY")
   [ -n "$browser_id" ] || fail "Kernel returned no browser session id."
   KERNEL_BROWSER="$browser_id"
+  # The recorder attaches to the cloud browser through its DevTools address (cdp_ws_url in Kernel's API
+  # reference; it carries a token). Kept in a private file and never shown. Attaching is unverified until a
+  # Sandbox run.
+  [ -z "$helper_port" ] || cloud_connect_file "$KERNEL_BODY" '.cdp_ws_url'
 
   say ""
   say "A Kernel browser is running through session $(basename "$session" .json)."
@@ -749,14 +1107,9 @@ cmd_kernel() {
   else
     say "Kernel returned no live view link. Open the browser from your Kernel dashboard."
   fi
+  cloud_adapt_line Kernel
+  autofill_line
   say ""
-  if [ -t 0 ]; then
-    read -r -p "Press Enter to close the Kernel browser and remove what was registered. " _ || true
-  else
-    say "This command runs until the Kernel browser closes (30 minutes idle) or it is stopped."
-    while kernel_call GET "/browsers/$browser_id"; [ "$KERNEL_CODE" = 200 ]; do sleep 30; done
-  fi
-  say "Closing the Kernel browser and removing what was registered..."
 }
 
 # ---------------------------------------------------------------- Browser Use cloud browser
@@ -806,9 +1159,12 @@ bu_browser_body() {  # bu_browser_body <session file> <extension id or empty>
 # By default this is ./awg start with that address open: the local browser, on the session, with the full
 # Control Panel. --cloud starts the browser in Browser Use Cloud instead.
 cmd_browser_use() {
+  # The agent types the card itself, so the panel does not fill it unless AWG_AUTOFILL=on.
+  AUTOFILL_DEFAULT=off
   if [ "${1:-}" = --cloud ]; then
     shift
     [ "${1:-}" != --text ] || fail "--text is available for local Browser Use."
+    if [ "${1:-}" = --no-autofill ]; then AUTOFILL_OPTION=off; shift; fi
     cmd_browser_use_cloud "$@"
     return
   fi
@@ -817,8 +1173,9 @@ cmd_browser_use() {
 Open the kit's browser on a reveal session with Chrome DevTools on 127.0.0.1:\${AWG_CDP_PORT:-9222},
 for a Browser Use agent:  Browser(cdp_url='http://127.0.0.1:9222')
 --text starts the local browser on a synthetic text-only session.
---cloud starts a Browser Use cloud browser on the session instead. The first run asks for your API key and saves it."; return ;;
-    --text) ;;
+--cloud starts a Browser Use cloud browser on the session instead. The first run asks for your API key and saves it.
+Card autofill is off here, because the agent types the card itself; AWG_AUTOFILL=on turns it on."; return ;;
+    --text|--no-autofill) ;;
     --*) fail "unknown option for browser-use: $1" ;;
   esac
   [[ "${AWG_CDP_PORT:=9222}" =~ ^[0-9]+$ ]] || fail "AWG_CDP_PORT must be a port number."
@@ -860,9 +1217,12 @@ cmd_browser_use_cloud() {
   BU_PANEL_DIR="$STATE_DIR/panel-extension/$(date +%s)-$$"
   mkdir -p "$STATE_DIR/panel-extension"
   chmod 700 "$STATE_DIR/panel-extension"
+  local -a autofill=()
+  if autofill_off; then autofill=(--no-card-autofill); fi
   PYTHONDONTWRITEBYTECODE=1 uv run --quiet --no-project --python "$PYTHON_VERSION" \
     python "$PANEL_DIR/start-proxy-controls.py" --session "$session" --output "$BU_PANEL_DIR" --managed-route \
-    --environment "$ENVIRONMENT" --credentials-file "$CREDENTIALS" --sessions-dir "$SESSIONS_DIR" --exit-with-pid "$$" > "$HELPER_LOG" 2>&1 &
+    --environment "$ENVIRONMENT" --credentials-file "$CREDENTIALS" --sessions-dir "$SESSIONS_DIR" --exit-with-pid "$$" \
+    ${autofill[@]+"${autofill[@]}"} > "$HELPER_LOG" 2>&1 &
   BU_HELPER=$!
   for _ in $(seq 1 60); do
     grep -q 'Proxy controls are ready' "$HELPER_LOG" 2>/dev/null && break
@@ -1006,6 +1366,7 @@ bb_cleanup() {
   [ -z "$BB_BODY" ] || rm -f "$BB_BODY"
   [ -z "$BB_ZIP" ] || rm -f "$BB_ZIP"
   [ -z "$BB_CA" ] || rm -f "$BB_CA"
+  [ -z "$CLOUD_CONNECT" ] || rm -f "$CLOUD_CONNECT" "$CLOUD_CONNECT.tmp"
 }
 
 # The browser to create: the reveal session as Browserbase's external proxy, trusting the session's certificate authority.
@@ -1057,34 +1418,89 @@ bb_start_browser() {  # bb_start_browser <session file> <extension id or empty>
 # the browser's external proxy and its certificate authority is uploaded, so the browser's traffic
 # passes through the session.
 cmd_browserbase() {
-  local url="${1:-}" host="" session browser_id live="" site="" cdp extension_id="" runtime_id="" helper_port=""
-  local panel_url="" panel_live="" attempt
-  local -a tabs=()
-  case "$url" in
-    --help|-h) say "Usage: ./awg browserbase [url]
+  cloud_options browserbase "Usage: ./awg browserbase [--no-adapt | --review] [--no-autofill] [url]
 Start a Browserbase cloud browser on a reveal session, with the Control Panel open in a tab.
-The first run asks for your Browserbase API key and saves it. BROWSERBASE_PROJECT_ID is optional: Browserbase reads the project from the key."; return ;;
-    --*) fail "unknown option for browserbase: $url" ;;
-  esac
+The first run asks for your Browserbase API key and saves it. BROWSERBASE_PROJECT_ID is optional: Browserbase reads the project from the key.
+In Sandbox, automatic adaptation is on: a checkout with card traffic that has no adapter gets one deployed to
+this Sandbox tenant and a fresh session, and the Browserbase browser is restarted on that session (its cart,
+cookies and agent connections are lost; the live link and Browserbase session change). At most 3 restarts.
+--no-adapt  no recorder, nothing deployed (AWG_ADAPT=off does the same).
+--review    recordings are drafted; deploy only with the panel's Deploy button; no restart.
+--no-autofill  the Control Panel does not fill the stand-in card into checkout forms (AWG_AUTOFILL=off does
+            the same). Autofill never submits. Use it when your agent types the card." "$@"
+  [ -z "$CLOUD_HELP" ] || return 0
+  local url="$CLOUD_URL" next="" rc
   for tool in curl jq; do have "$tool" || fail "$tool is required. Install it with your package manager (macOS: brew install $tool)."; done
   need_provider_key "${BROWSERBASE_KEY[@]}"
   need_uv
   ensure_credentials
-  [ -z "$url" ] || host=$(printf '%s' "$url" | sed -E 's#^[a-z]+://##; s#[/:?].*$##')
-  session=$(latest_session)
-  if session_alive "$session" && { [ -z "$host" ] || jq -e --arg h "$host" '(.data.attributes.allowed_hosts // []) | index($h)' "$session" >/dev/null; }; then
-    say "Using the current session: $(basename "$session" .json)"
-  else
-    say "Creating a reveal session${host:+ for $host}..."
-    cmd_session "$host"
-    session=$(latest_session)
+  # The panel, Browserbase's answers and the connect file hold this session's credentials: removed on the way out.
+  trap bb_cleanup EXIT
+  while true; do
+    bb_launch "$url" "$next"
+    [ -z "$next" ] || cloud_bindings_line
+    rc=0; bb_wait || rc=$?
+    [ "$rc" = 2 ] || break
+    CLOUD_RESTARTS=$((CLOUD_RESTARTS + 1))
+    say ""
+    say "The checkout was adapted. Restarting the Browserbase browser on session $(basename "$CLOUD_NEXT" .json) (restart $CLOUD_RESTARTS of 3)..."
+    bb_cleanup
+    bb_reset
+    next="$CLOUD_NEXT"
+  done
+  say "Closing the Browserbase browser and removing what was uploaded..."
+}
+
+bb_reset() {
+  BB_BODY=""; BB_BROWSER=""; BB_CERTIFICATE=""; BB_EXTENSION=""; BB_ZIP=""; BB_CA=""
+  BB_HELPER=""; BB_RELAY=""; BB_PANEL_DIR=""
+  CLOUD_CONNECT=""; CLOUD_RELAUNCH=""
+}
+
+bb_poll() {
+  bb_call GET "/sessions/$BB_BROWSER"
+  [ "$BB_CODE" = 200 ] && jq -e '.status == "RUNNING"' "$BB_BODY" >/dev/null 2>&1
+}
+
+bb_wait() {
+  if [ -n "$CLOUD_RELAUNCH" ]; then
+    [ -t 0 ] || say "This command runs until the Browserbase browser closes (after 30 minutes) or it is stopped."
+    cloud_wait bb_poll "Press Enter to close the Browserbase browser and remove what was uploaded. "
+    return
   fi
+  if [ -t 0 ]; then
+    read -r -p "Press Enter to close the Browserbase browser and remove what was uploaded. " _ || true
+  else
+    say "This command runs until the Browserbase browser closes (after 30 minutes) or it is stopped."
+    while bb_call GET "/sessions/$BB_BROWSER"; [ "$BB_CODE" = 200 ] && jq -e '.status == "RUNNING"' "$BB_BODY" >/dev/null 2>&1; do sleep 30; done
+  fi
+}
+
+# One Browserbase browser on one session: the session chosen as before, or an adapted session file.
+bb_launch() {  # bb_launch <url> <adapted session file or empty>
+  local url="$1" host="" session browser_id live="" site="" cdp extension_id="" runtime_id="" helper_port=""
+  local panel_url="" panel_live="" attempt
+  local -a tabs=()
+  CLOUD_RELAUNCH=""; CLOUD_UV=(); CLOUD_ARGS=()
+  [ -z "$url" ] || host=$(printf '%s' "$url" | sed -E 's#^[a-z]+://##; s#[/:?].*$##')
+  if [ -n "$2" ]; then
+    session="$2"  # Adapted for this checkout: used as it is, without the allowed-hosts reuse test.
+    say "Using the adapted session: $(basename "$session" .json)"
+  else
+    session=$(latest_session)
+    if session_alive "$session" && { [ -z "$host" ] || jq -e --arg h "$host" '(.data.attributes.allowed_hosts // []) | index($h)' "$session" >/dev/null; }; then
+      say "Using the current session: $(basename "$session" .json)"
+    else
+      say "Creating a reveal session${host:+ for $host}..."
+      cmd_session "$host"
+      session=$(latest_session)
+    fi
+  fi
+  CLOUD_SESSION="$session"
   bb_browser_body "$session" "" "" >/dev/null || fail "the saved session has no usable proxy details. Create a new one with ./awg session"
   jq -e '.data.attributes.proxy.ca_bundle | strings | select(length > 0)' "$session" >/dev/null 2>&1 \
     || fail "the saved session has no certificate authority. Create a new one with ./awg session"
 
-  # The panel and Browserbase's answers hold this session's credentials, so everything is removed on the way out.
-  trap bb_cleanup EXIT
   BB_BODY=$(mktemp "$STATE_DIR/browserbase.XXXXXX")
   BB_ZIP="$STATE_DIR/browserbase-panel.$$.zip"
 
@@ -1098,9 +1514,11 @@ The first run asks for your Browserbase API key and saves it. BROWSERBASE_PROJEC
   BB_PANEL_DIR="$STATE_DIR/panel-extension/$(date +%s)-$$"
   mkdir -p "$STATE_DIR/panel-extension"
   chmod 700 "$STATE_DIR/panel-extension"
-  PYTHONDONTWRITEBYTECODE=1 uv run --quiet --no-project --python "$PYTHON_VERSION" \
+  cloud_adapt_args browserbase
+  PYTHONDONTWRITEBYTECODE=1 uv run --quiet --no-project --python "$PYTHON_VERSION" ${CLOUD_UV[@]+"${CLOUD_UV[@]}"} \
     python "$PANEL_DIR/start-proxy-controls.py" --session "$session" --output "$BB_PANEL_DIR" --managed-route \
-    --environment "$ENVIRONMENT" --credentials-file "$CREDENTIALS" --sessions-dir "$SESSIONS_DIR" --exit-with-pid "$$" > "$HELPER_LOG" 2>&1 &
+    --environment "$ENVIRONMENT" --credentials-file "$CREDENTIALS" --sessions-dir "$SESSIONS_DIR" --exit-with-pid "$$" \
+    ${CLOUD_ARGS[@]+"${CLOUD_ARGS[@]}"} > "$HELPER_LOG" 2>&1 &
   BB_HELPER=$!
   for _ in $(seq 1 60); do
     grep -q 'Proxy controls are ready' "$HELPER_LOG" 2>/dev/null && break
@@ -1132,6 +1550,8 @@ The first run asks for your Browserbase API key and saves it. BROWSERBASE_PROJEC
   bb_start_browser "$session" "$extension_id" || fail "the Browserbase browser was not started."
   browser_id="$BB_BROWSER"
   cdp=$(jq -r '.connectUrl // empty' "$BB_BODY")
+  # The recorder attaches through the same connect address, kept in a private file and never shown.
+  [ -z "$helper_port" ] || cloud_connect_file "$BB_BODY" '.connectUrl'
 
   say ""
   say "A Browserbase browser is running through session $(basename "$session" .json)."
@@ -1205,14 +1625,9 @@ The first run asks for your Browserbase API key and saves it. BROWSERBASE_PROJEC
     say "Connect your agent, Playwright or Stagehand using your own Browserbase API key and this session ID:"
     say "  wss://connect.browserbase.com?apiKey=<BROWSERBASE_API_KEY>&sessionId=$browser_id"
   fi
+  cloud_adapt_line Browserbase
+  autofill_line
   say ""
-  if [ -t 0 ]; then
-    read -r -p "Press Enter to close the Browserbase browser and remove what was uploaded. " _ || true
-  else
-    say "This command runs until the Browserbase browser closes (after 30 minutes) or it is stopped."
-    while bb_call GET "/sessions/$browser_id"; [ "$BB_CODE" = 200 ] && jq -e '.status == "RUNNING"' "$BB_BODY" >/dev/null 2>&1; do sleep 30; done
-  fi
-  say "Closing the Browserbase browser and removing what was uploaded..."
 }
 
 cmd_sitecheck() {
@@ -1240,6 +1655,7 @@ case "${1:-}" in
   credentials) shift; cmd_credentials "$@" ;;
   session)     shift; cmd_session "$@" ;;
   start)       shift; cmd_start "$@" ;;
+  adapt)       shift; cmd_adapt "$@" ;;
   kernel)      shift; cmd_kernel "$@" ;;
   browser-use) shift; cmd_browser_use "$@" ;;
   browserbase) shift; cmd_browserbase "$@" ;;

@@ -3,11 +3,18 @@ import base64
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+
+try:
+    import pty
+except ImportError:  # Not on every platform.
+    pty = None
 
 KIT = Path(__file__).resolve().parents[1]
 
@@ -35,6 +42,14 @@ class WrapperTests(unittest.TestCase):
         # No terminal on stdin: run from a terminal, the cloud browser commands would wait for Enter.
         return subprocess.run(['/bin/bash', str(KIT / 'awg'), *args], env=self.env, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=20)
+
+    def test_no_apostrophe_inside_a_default_or_alternate_expansion(self):
+        # macOS Bash 3.2 reads an apostrophe inside ${NAME:+…} or ${NAME:-…} within double quotes as an opening
+        # single quote, so the rest of the script no longer parses. Newer bash accepts it, so scan statically.
+        pattern = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*:[+-][^}]*'[^}]*\}")
+        offenders = [f'awg:{number}: {line.strip()}' for number, line in
+                     enumerate((KIT / 'awg').read_text().splitlines(), 1) if pattern.search(line)]
+        self.assertEqual(offenders, [])
 
     def test_help_and_invalid_setup_do_not_install_anything(self):
         self.script('uv', 'echo unexpected-install >&2; exit 99')
@@ -121,11 +136,16 @@ else exit 93; fi''')
     def test_live_listing_does_not_enable_provisioning_or_browser_workflows(self):
         self.script('uv', 'echo unexpected-runtime >&2; exit 99')
         self.env['AWG_ENVIRONMENT'] = 'live'
-        for command in ('setup', 'session', 'start', 'kernel', 'browserbase'):
-            result = self.run_awg(command)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn('dev kit runs in dev or sandbox', result.stderr)
-            self.assertNotIn('unexpected-runtime', result.stderr)
+        # Nothing may reach VGS: no session is created before the refusal.
+        self.script('curl', 'echo unexpected-network >&2; exit 99')
+        for command in ('setup', 'session', 'start', 'adapt', 'kernel', 'browserbase'):
+            for args in ((command,), (command, 'https://example.com/checkout')):
+                result = self.run_awg(*args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('dev kit runs in dev or sandbox', result.stderr)
+                self.assertNotIn('unexpected-runtime', result.stderr)
+                self.assertNotIn('unexpected-network', result.stderr)
+        self.assertFalse((self.awg_root / 'live' / 'sessions').exists())
 
     def test_start_builds_session_and_cleans_up_helper(self):
         (self.state / 'sandbox.env').write_text('VGS_TENANT=tntFixture\nVGS_CLIENT_ID=fixture\nVGS_CLIENT_SECRET=fixture\n')
@@ -313,15 +333,255 @@ else exit 93; fi''')
         self.env['AWG_CDP_PORT'] = '9333'
         self.assertEqual(self.run_awg('browser-use').returncode, 0)
         self.assertTrue((self.root / 'browser-args').read_text().strip().endswith('--cdp-port 9333'))
-        # A plain start opens no DevTools port.
+        # A plain start opens a DevTools port for the recorder only, picked free and not announced to agents;
+        # --no-adapt opens none.
         del self.env['AWG_CDP_PORT']
         (self.root / 'browser-args').unlink()
         self.assertEqual(self.run_awg('start').returncode, 0)
-        self.assertNotIn('--cdp-port', (self.root / 'browser-args').read_text())
+        self.assertRegex((self.root / 'browser-args').read_text(), r'--cdp-port \d+ --cdp-quiet')
+        self.assertEqual(self.run_awg('start', '--no-adapt').returncode, 0)
+        self.assertNotIn('--cdp-port', (self.root / 'browser-args').read_text().splitlines()[-1])
         refused = self.run_awg('browser-use', '--nope')
         self.assertIn('unknown option for browser-use', refused.stderr)
         self.assertIn('--text is available for local Browser Use.',
                       self.run_awg('browser-use', '--cloud', '--text').stderr)
+
+    def test_start_adapts_by_default_and_adapt_adds_the_mcp_companion(self):
+        (self.state / 'sandbox.env').write_text('VGS_TENANT=tntFixture\nVGS_CLIENT_ID=fixture\nVGS_CLIENT_SECRET=fixture\n')
+        (self.state / 'sessions').mkdir()
+        session = self.state / 'sessions/RSFixture.json'
+        session.write_text(json.dumps({'data': {'id': 'RSFixture', 'attributes': {'expires_at': '2099-01-01T00:00:00Z', 'allowed_hosts': ['example.com']}}}))
+        (self.state / 'latest-session').write_text(str(session))
+        self.script('uv', '''
+args="$*"
+if [[ "$args" = *start-proxy-controls.py* ]]; then
+  printf '%s\\n' "$*" >> "$FIXTURE_ROOT/helper-args"
+  echo 'Proxy controls are ready'
+  exec sleep 15
+elif [[ "$args" = *launch-panel.py* ]]; then
+  printf '%s\\n' "$*" >> "$FIXTURE_ROOT/browser-args"
+else exit 93; fi''')
+        port = self.free_port()
+        self.env['AWG_CDP_PORT'] = str(port)
+        devtools = f'http://127.0.0.1:{port}'
+        adaptation = f'--recording-browser-url {devtools} --adapter-deploy --kit-wrapper {KIT}/awg'
+
+        def last(name):
+            return (self.root / name).read_text().splitlines()[-1]
+
+        # ./awg start in Sandbox: automatic adaptation (follow mode) by default, and no MCP companion.
+        result = self.run_awg('start', 'https://example.com/checkout')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        helper = last('helper-args')
+        self.assertIn('--with-requirements ' + str(KIT / 'tools/vgs-proxy-controls/requirements-recording.txt'), helper)
+        self.assertRegex(helper, r'--exit-with-pid \d+ ' + re.escape(f'{adaptation} --auto-adapt --auto-follow') + '$')
+        for flag in ('--enable-mcp', '--mcp-write', 'requirements-mcp.txt', '--auto-record-url'):
+            self.assertNotIn(flag, helper)
+        self.assertIn(f'--cdp-port {port} https://example.com/checkout', last('browser-args'))
+        self.assertIn('Automatic adaptation: this browser is watched for checkouts', result.stdout)
+        self.assertIn('--no-adapt turns it off', result.stdout)
+        self.assertNotIn('MCP client configuration', result.stdout)
+        # Off switches: --no-adapt and AWG_ADAPT=off are the plain start, with no recorder and no DevTools port.
+        del self.env['AWG_CDP_PORT']
+        for args, env in ((('start', '--no-adapt'), {}), (('start',), {'AWG_ADAPT': 'off'})):
+            result = subprocess.run(['/bin/bash', str(KIT / 'awg'), *args], env={**self.env, **env},
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn('--recording-browser-url', last('helper-args'))
+            self.assertNotIn('--adapter-deploy', last('helper-args'))
+            self.assertNotIn('--cdp-port', last('browser-args'))
+            self.assertNotIn('Automatic adaptation', result.stdout)
+        # --text sessions have no card: no adaptation.
+        text_session = self.state / 'sessions/RSText.json'
+        text_session.write_text(json.dumps({'data': {'id': 'RSText', 'attributes': {'expires_at': '2099-01-01T00:00:00Z'}}}))
+        (self.state / 'latest-text-session').write_text(str(text_session))
+        self.assertEqual(self.run_awg('start', '--text').returncode, 0)
+        self.assertNotIn('--adapter-deploy', last('helper-args'))
+        # --review: the recorder is available, nothing is deployed automatically.
+        self.env['AWG_CDP_PORT'] = str(port)
+        result = self.run_awg('start', '--review')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(last('helper-args').endswith(adaptation), last('helper-args'))
+        self.assertIn('Adaptation: review.', result.stdout)
+        self.assertIn('cannot be combined', self.run_awg('start', '--review', '--no-adapt').stderr)
+        # ./awg adapt = start plus the assistant's MCP companion; no generic gateway writes.
+        result = self.run_awg('adapt', 'https://example.com/checkout')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        helper = last('helper-args')
+        mcp = self.state / 'mcp'
+        self.assertIn('--with-requirements ' + str(KIT / 'tools/vgs-proxy-controls/requirements-mcp.txt'), helper)
+        self.assertTrue(helper.endswith(f'--enable-mcp --mcp-directory {mcp} --mcp-browser-url {devtools} '
+                                        f'{adaptation} --auto-adapt --auto-follow'), helper)
+        self.assertNotIn('--mcp-write', helper)
+        self.assertNotIn('--auto-record-url', helper)
+        self.assertIn(f'--cdp-port {port} https://example.com/checkout', last('browser-args'))
+        self.assertNotIn('--cdp-quiet', last('browser-args'))
+        self.assertIn('MCP client configuration: ' + str(mcp / 'mcp-client.json'), result.stdout)
+        self.assertIn('Automatic adaptation:', result.stdout)
+        self.assertEqual(mcp.stat().st_mode & 0o777, 0o700)
+        result = self.run_awg('adapt', '--review')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        helper = last('helper-args')
+        self.assertTrue(helper.endswith(f'--mcp-browser-url {devtools} {adaptation}'), helper)
+        for flag in ('--mcp-write', '--auto-adapt', '--auto-follow', '--auto-record-url'):
+            self.assertNotIn(flag, helper)
+        self.assertIn("deployed to this Sandbox tenant only from the panel's Deploy button or the assistant's", result.stdout)
+        # Variables from the environment cannot add MCP or writes to a start, nor review to adapt.
+        self.env.update(ADAPT_REVIEW='1', HELPER_ARGS='--mcp-write', ADAPT_MCP_CONFIG='/tmp/fixture.json', ADAPT_MCP_DIR='/tmp')
+        result = self.run_awg('start')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for flag in ('--enable-mcp', '--mcp-write', 'requirements-mcp.txt'):
+            self.assertNotIn(flag, last('helper-args'))
+        self.assertTrue(last('helper-args').endswith('--auto-adapt --auto-follow'))
+        self.assertNotIn('MCP client configuration', result.stdout)
+        self.run_awg('adapt')
+        self.assertTrue(last('helper-args').endswith('--auto-adapt --auto-follow'))
+        self.assertIn('unknown option for adapt', self.run_awg('adapt', '--deploy').stderr)
+        self.assertIn('unknown option for adapt', self.run_awg('adapt', '--text').stderr)
+        self.assertIn('Usage: ./awg adapt', self.run_awg('adapt', '--help').stdout)
+        self.assertIn('Usage: ./awg start', self.run_awg('start', '--help').stdout)
+
+    def test_start_picks_a_free_recorder_port_when_none_is_set(self):
+        (self.state / 'sandbox.env').write_text('VGS_TENANT=tntFixture\nVGS_CLIENT_ID=fixture\nVGS_CLIENT_SECRET=fixture\n')
+        (self.state / 'sessions').mkdir()
+        session = self.state / 'sessions/RSFixture.json'
+        session.write_text(json.dumps({'data': {'id': 'RSFixture', 'attributes': {'expires_at': '2099-01-01T00:00:00Z'}}}))
+        (self.state / 'latest-session').write_text(str(session))
+        self.script('uv', '''
+args="$*"
+if [[ "$args" = *start-proxy-controls.py* ]]; then
+  printf '%s\\n' "$*" >> "$FIXTURE_ROOT/helper-args"
+  echo 'Proxy controls are ready'
+  exec sleep 15
+elif [[ "$args" = *launch-panel.py* ]]; then
+  printf '%s\\n' "$*" >> "$FIXTURE_ROOT/browser-args"
+else exit 93; fi''')
+        ports = set()
+        for _ in range(2):
+            self.assertEqual(self.run_awg('start').returncode, 0)
+            browser = (self.root / 'browser-args').read_text().splitlines()[-1]
+            port = int(browser.split('--cdp-port ')[1].split()[0])
+            self.assertTrue(20000 <= port < 60000)
+            self.assertIn('--cdp-quiet', browser)  # Not announced as an agent address.
+            self.assertIn(f'--recording-browser-url http://127.0.0.1:{port} ',
+                          (self.root / 'helper-args').read_text().splitlines()[-1])
+            ports.add(port)
+        self.assertTrue(ports)
+
+    def test_card_autofill_switches(self):
+        (self.state / 'sandbox.env').write_text('VGS_TENANT=tntFixture\nVGS_CLIENT_ID=fixture\nVGS_CLIENT_SECRET=fixture\n')
+        (self.state / 'sessions').mkdir()
+        session = self.state / 'sessions/RSFixture.json'
+        session.write_text(json.dumps({'data': {'id': 'RSFixture', 'attributes': {'expires_at': '2099-01-01T00:00:00Z', 'allowed_hosts': ['example.com']}}}))
+        (self.state / 'latest-session').write_text(str(session))
+        text_session = self.state / 'sessions/RSText.json'
+        text_session.write_text(json.dumps({'data': {'id': 'RSText', 'attributes': {'expires_at': '2099-01-01T00:00:00Z'}}}))
+        (self.state / 'latest-text-session').write_text(str(text_session))
+        self.script('uv', '''
+args="$*"
+if [[ "$args" = *start-proxy-controls.py* ]]; then
+  printf '%s\\n' "$*" >> "$FIXTURE_ROOT/helper-args"
+  echo 'Proxy controls are ready'
+  exec sleep 15
+elif [[ "$args" = *launch-panel.py* ]]; then
+  printf '%s\\n' "$*" >> "$FIXTURE_ROOT/browser-args"
+else exit 93; fi''')
+        line = 'Card autofill: the Control Panel fills'
+
+        def run(*args, **env):
+            (self.root / 'helper-args').unlink(missing_ok=True)
+            result = subprocess.run(['/bin/bash', str(KIT / 'awg'), *args], env={**self.env, **env},
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+            helper = (self.root / 'helper-args').read_text() if (self.root / 'helper-args').exists() else ''
+            return result, helper
+
+        # On by default for start and adapt, with or without adaptation; off with --no-autofill or AWG_AUTOFILL=off.
+        for args, env, off in ((('start',), {}, False),
+                               (('start', '--no-adapt'), {}, False),
+                               (('start', '--no-autofill'), {}, True),
+                               (('start', '--no-adapt', '--no-autofill', 'https://example.com/'), {}, True),
+                               (('start', '--review', '--no-autofill'), {}, True),
+                               (('start',), {'AWG_AUTOFILL': 'off'}, True),
+                               (('start', '--no-adapt'), {'AWG_AUTOFILL': 'off'}, True),
+                               (('start',), {'AWG_AUTOFILL': 'on'}, False),
+                               (('start', '--no-autofill'), {'AWG_AUTOFILL': 'on'}, True),  # The option wins.
+                               (('start', '--text'), {}, True),  # A text session has no card to fill.
+                               (('adapt',), {}, False),
+                               (('adapt', '--no-autofill'), {}, True),
+                               (('browser-use',), {}, True),  # The agent types the card itself.
+                               (('browser-use', '--text'), {}, True),
+                               (('browser-use', '--no-autofill'), {}, True),
+                               (('browser-use',), {'AWG_AUTOFILL': 'on'}, False)):
+            result, helper = run(*args, **env)
+            self.assertEqual(result.returncode, 0, (args, env, result.stderr))
+            self.assertEqual('--no-card-autofill' in helper, off, (args, env, helper))
+            self.assertEqual(line in result.stdout, not off, (args, env))
+        # Adaptation flags are unchanged by autofill.
+        result, helper = run('start', '--no-autofill')
+        self.assertIn('--auto-adapt --auto-follow', helper)
+        result, helper = run('adapt', '--no-autofill')
+        self.assertIn('--enable-mcp', helper)
+        # A value that is neither on nor off stops before anything starts.
+        result, helper = run('start', AWG_AUTOFILL='maybe')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('AWG_AUTOFILL must be on or off', result.stderr)
+        self.assertEqual(helper, '')
+        # Options go before the url, and the usage texts name the option.
+        self.assertIn('options go before the url', run('start', 'https://example.com/', '--no-autofill')[0].stderr)
+        self.assertIn('--no-autofill', run('start', '--help')[0].stdout)
+        self.assertIn('--no-autofill', run('adapt', '--help')[0].stdout)
+        self.assertIn('AWG_AUTOFILL=on', run('browser-use', '--help')[0].stdout)
+
+    def test_kernel_card_autofill_switches(self):
+        self.kernel_stubs(running_polls=0)
+        self.save_cloud_sessions('RSFixture')
+        for args, env, off in ((('kernel',), {}, False),
+                               (('kernel', '--no-autofill'), {}, True),
+                               (('kernel', '--no-adapt', '--no-autofill'), {}, True),
+                               (('kernel', '--no-adapt'), {}, False),
+                               (('kernel',), {'AWG_AUTOFILL': 'off'}, True)):
+            (self.root / 'helper-args').unlink(missing_ok=True)
+            result = subprocess.run(['/bin/bash', str(KIT / 'awg'), *args], env={**self.env, **env},
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual('--no-card-autofill' in (self.root / 'helper-args').read_text(), off, args)
+            self.assertEqual('Card autofill: the Control Panel fills' in result.stdout, not off, args)
+        (self.root / 'helper-args').unlink(missing_ok=True)
+        invalid = subprocess.run(['/bin/bash', str(KIT / 'awg'), 'kernel'], env={**self.env, 'AWG_AUTOFILL': 'x'},
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertIn('AWG_AUTOFILL must be on or off', invalid.stderr)
+        self.assertFalse((self.root / 'helper-args').exists())  # Stopped before anything was created.
+        self.assertIn('[--no-autofill]', self.run_awg('kernel', '--help').stdout)
+        # Without the tunnel tools no helper runs, so the default cannot be preset: the launcher says so.
+        (self.root / 'helper-args').unlink(missing_ok=True)
+        self.env['AWG_KERNEL_TUNNEL'] = '0'
+        result = self.run_cloud('kernel', '--no-autofill')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Card autofill cannot be preset without the local helper', result.stdout)
+        self.assertFalse((self.root / 'helper-args').exists())
+
+    def free_port(self):
+        import socket
+        with socket.socket() as probe:
+            probe.bind(('127.0.0.1', 0))
+            return probe.getsockname()[1]
+
+    def test_adapt_stops_when_another_browser_holds_the_devtools_port(self):
+        import socket
+        (self.state / 'sandbox.env').write_text('VGS_TENANT=tntFixture\nVGS_CLIENT_ID=fixture\nVGS_CLIENT_SECRET=fixture\n')
+        self.script('uv', 'printf "%s\\n" "$*" >> "$FIXTURE_ROOT/uv-args"; exit 0')
+        self.script('curl', 'echo unexpected-network >&2; exit 99')
+        with socket.socket() as other_browser:
+            other_browser.bind(('127.0.0.1', 0))
+            other_browser.listen()
+            port = other_browser.getsockname()[1]
+            self.env['AWG_CDP_PORT'] = str(port)
+            result = self.run_awg('adapt', 'https://example.com/checkout')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f'port {port} is in use; close the other browser or set AWG_CDP_PORT', result.stderr)
+        self.assertNotIn('unexpected-network', result.stderr)  # Stopped before any session was created.
+        self.assertFalse((self.root / 'uv-args').exists() and 'start-proxy-controls.py' in (self.root / 'uv-args').read_text())
 
     def test_browser_use_cloud_passes_the_session_as_a_custom_proxy_and_cleans_up(self):
         (self.state / 'sandbox.env').write_text('VGS_TENANT=tntFixture\nVGS_CLIENT_ID=fixture\nVGS_CLIENT_SECRET=fixture\n')
@@ -428,6 +688,13 @@ else exit 93; fi''')
         full = self.run_awg('browser-use', '--cloud')
         self.assertEqual(full.returncode, 0, full.stderr)
         self.assertIn('--managed-route', (self.root / 'helper-args').read_text())
+        # The agent types the card itself: no card autofill by default, AWG_AUTOFILL=on turns it on.
+        self.assertIn('--no-card-autofill', (self.root / 'helper-args').read_text())
+        self.assertNotIn('Card autofill:', full.stdout)
+        filling = subprocess.run(['/bin/bash', str(KIT / 'awg'), 'browser-use', '--cloud'], env={**self.env, 'AWG_AUTOFILL': 'on'},
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+        self.assertEqual(filling.returncode, 0, filling.stderr)
+        self.assertNotIn('--no-card-autofill', (self.root / 'helper-args').read_text())
         self.assertIn('--folder', (self.root / 'build-args').read_text())
         relay = (self.root / 'relay-args').read_text()
         self.assertIn('helper-relay.py 4567 runtimefixture', relay)
@@ -498,6 +765,315 @@ elif [[ "$args" = *"-X GET $api/sessions/browser-fixture"* ]]; then
 elif [[ "$args" = *"-X DELETE $api/"* ]]; then
   printf 204
 else exit 94; fi'''
+
+    # ---- automatic adaptation in cloud browsers (Kernel, Browserbase)
+
+    CLOUD_ADDRESS = 'wss://cdp.example/fixture-cdp-address-secret'
+    BINDINGS_LINE = 'New bindings can take up to two minutes to take effect'
+
+    def save_cloud_sessions(self, *ids):
+        (self.state / 'sessions').mkdir(exist_ok=True)
+        for sid in ids:
+            (self.state / 'sessions' / f'{sid}.json').write_text(json.dumps({'data': {'id': sid, 'attributes': {
+                'expires_at': '2099-01-01T00:00:00Z', 'allowed_hosts': ['example.com'],
+                'proxy': {'url': 'https://US%40fixture:fixture-proxy-secret@tntFixture.sandbox.verygoodproxy.com:3443',
+                          'ca_bundle': '-----BEGIN CERTIFICATE-----\nfixture\n-----END CERTIFICATE-----\n',
+                          'pac_url': f'https://sandbox.vgsapi.com/reveal-sessions/{sid}.pac'}}}}))
+        (self.state / 'latest-session').write_text(str(self.state / 'sessions' / f'{ids[0]}.json'))
+
+    # A helper that records its arguments, waits for the connect file, records its mode and content, then prints
+    # the markers listed for this launch in FIXTURE_ROOT/markers-<n> (one line each).
+    CLOUD_HELPER = r'''
+  n=$(( $(cat "$FIXTURE_ROOT/launches" 2>/dev/null || echo 0) + 1 ))
+  echo "$n" > "$FIXTURE_ROOT/launches"
+  echo 0 > "$FIXTURE_ROOT/polls"
+  printf '%s\n' "$args" >> "$FIXTURE_ROOT/helper-args"
+  connect=""; output=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --recording-connect-file) connect="$2" ;;
+      --output) output="$2" ;;
+    esac
+    shift
+  done
+  mkdir -p "$output"
+  printf '%s\n' 'const CATALOG = {"url": "http://127.0.0.1:4567"};' > "$output/background.js"
+  echo 'Proxy controls are ready'
+  if [ -n "$connect" ]; then
+    for _ in $(seq 1 50); do [ -f "$connect" ] && break; sleep 0.1; done
+    if [ -f "$connect" ]; then
+      ls -l "$connect" | cut -c1-10 >> "$FIXTURE_ROOT/connect-modes"
+      cat "$connect" >> "$FIXTURE_ROOT/connect-contents"
+    fi
+    [ ! -f "$FIXTURE_ROOT/markers-$n" ] || cat "$FIXTURE_ROOT/markers-$n"
+  fi
+  exec sleep 30'''
+
+    def kernel_stubs(self, running_polls=1000):
+        """Kernel API, tunnel tools and helper stand-ins. GET /browsers answers 200 until the last launch has been
+        polled `running_polls` times."""
+        self.script('websocat', 'exit 0')
+        self.script('kernel', 'printf "%s\\n" "$*" >> "$FIXTURE_ROOT/kernel-args"; exec sleep 30')
+        self.script('curl', '''
+out=""
+args="$*"
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = -o ]; then shift; out="$1"; fi
+  shift
+done
+printf '%s\\n' "$args" | sed -E 's/Bearer [^ ]+/Bearer <key>/' >> "$FIXTURE_ROOT/calls"
+if [[ "$args" = *"-X POST https://api.onkernel.com/browsers/browser_fixture/playwright/execute"* ]]; then
+  printf '%s' '{"success":true,"result":"extensionfixtureid"}' > "$out"; printf 200
+elif [[ "$args" = *"-X POST https://api.onkernel.com/extensions"* ]]; then
+  printf '%s' '{"id":"ext_fixture"}' > "$out"; printf 201
+elif [[ "$args" = *"-X POST https://api.onkernel.com/proxies"* ]]; then
+  cat > /dev/null; printf '%s' '{"id":"proxy_fixture"}' > "$out"; printf 201
+elif [[ "$args" = *"-X POST https://api.onkernel.com/browsers"* ]]; then
+  cat > /dev/null
+  printf '%s' "{\\"session_id\\":\\"browser_fixture\\",\\"browser_live_view_url\\":\\"https://live.example/fixture\\",\\"cdp_ws_url\\":\\"$FIXTURE_ADDRESS\\"}" > "$out"
+  printf 201
+elif [[ "$args" = *"-X GET https://api.onkernel.com/browsers/browser_fixture"* ]]; then
+  polls=$(( $(cat "$FIXTURE_ROOT/polls" 2>/dev/null || echo 0) + 1 )); echo "$polls" > "$FIXTURE_ROOT/polls"
+  if [ "$(cat "$FIXTURE_ROOT/launches" 2>/dev/null || echo 0)" -ge "$(cat "$FIXTURE_ROOT/last-launch")" ] && [ "$polls" -gt "$FIXTURE_RUNNING_POLLS" ]; then
+    printf 404
+  else printf 200; fi
+elif [[ "$args" = *"-X DELETE https://api.onkernel.com/"* ]]; then
+  printf 204
+else exit 94; fi''')
+        self.script('uv', '''
+args="$*"
+if [[ "$args" = *start-proxy-controls.py* ]]; then''' + self.CLOUD_HELPER + '''
+elif [[ "$args" = *build-extension.py* ]]; then
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = --output ]; then printf fixture-zip > "$2"; fi
+    shift
+  done
+else exit 93; fi''')
+        self.env.update(KERNEL_API_KEY='fixture-kernel-key', AWG_KERNEL_TUNNEL='1', AWG_KERNEL_TUNNEL_WAIT='1',
+                        AWG_CLOUD_WAIT='1', AWG_CLOUD_POLL='1', FIXTURE_ADDRESS=self.CLOUD_ADDRESS,
+                        FIXTURE_RUNNING_POLLS=str(running_polls))
+        (self.root / 'last-launch').write_text('1')
+        (self.state / 'sandbox.env').write_text('VGS_TENANT=tntFixture\nVGS_CLIENT_ID=fixture\nVGS_CLIENT_SECRET=fixture\n')
+
+    def run_cloud(self, *args, timeout=90):
+        return subprocess.run(['/bin/bash', str(KIT / 'awg'), *args], env=self.env, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=timeout)
+
+    def assert_address_private(self, result):
+        seen = result.stdout + result.stderr
+        for name in ('calls', 'helper-args', 'kernel-args'):
+            if (self.root / name).exists():
+                seen += (self.root / name).read_text()
+        if (self.state / 'helper.log').exists():
+            seen += (self.state / 'helper.log').read_text()
+        self.assertNotIn('fixture-cdp-address-secret', seen)
+
+    def test_kernel_adapts_and_restarts_the_browser_on_the_adapted_session_at_most_three_times(self):
+        self.kernel_stubs(running_polls=3)
+        self.save_cloud_sessions('RSFixture', 'RSAdapt1', 'RSAdapt2', 'RSAdapt3', 'RSAdapt4')
+        for n in range(1, 5):
+            (self.root / f'markers-{n}').write_text(f'AWG_ADAPTED_SESSION=RSAdapt{n}\n')
+        (self.root / 'last-launch').write_text('4')
+        result = self.run_cloud('kernel', 'https://example.com/checkout')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        helpers = (self.root / 'helper-args').read_text().splitlines()
+        self.assertEqual(len(helpers), 4)  # The first browser plus 3 restarts, then the cap.
+        for line in helpers:
+            self.assertIn('--with-requirements ' + str(KIT / 'tools/vgs-proxy-controls/requirements-recording.txt'), line)
+            self.assertRegex(line, r'--recording-connect-file \S+/kernel-connect\.\d+ --adapter-deploy --kit-wrapper \S+/awg '
+                                   r'--auto-adapt --auto-follow --adapt-relaunch$')
+        for n in range(1, 4):
+            self.assertIn(f'--session {self.state}/sessions/RSAdapt{n}.json', helpers[n])
+            self.assertIn(f'Using the adapted session: RSAdapt{n}', result.stdout)
+            self.assertIn(f'(restart {n} of 3)', result.stdout)
+        self.assertIn('already restarted the browser 3 times', result.stdout)
+        # Each restart, and not the first launch, says the new bindings need time; printed after the live link.
+        self.assertEqual(result.stdout.count(self.BINDINGS_LINE), 3)
+        self.assertGreater(result.stdout.index(self.BINDINGS_LINE), result.stdout.index('(restart 1 of 3)'))
+        self.assertIn('the Kernel browser is then restarted on that session', result.stdout)
+        # Every launch's browser, proxy and panel are removed, and so is its connect file.
+        calls = (self.root / 'calls').read_text()
+        self.assertEqual(calls.count('-X DELETE https://api.onkernel.com/browsers/browser_fixture'), 4)
+        self.assertEqual(calls.count('-X DELETE https://api.onkernel.com/proxies/proxy_fixture'), 4)
+        self.assertEqual(set((self.root / 'connect-modes').read_text().split()), {'-rw-------'})
+        self.assertEqual(set((self.root / 'connect-contents').read_text().split()), {self.CLOUD_ADDRESS})
+        self.assertEqual(list(self.state.glob('kernel-connect.*')), [])
+        self.assert_address_private(result)
+
+    def test_kernel_ignores_a_bad_or_unknown_adapted_session_marker(self):
+        self.kernel_stubs(running_polls=3)
+        self.save_cloud_sessions('RSFixture')
+        (self.root / 'markers-1').write_text('AWG_ADAPTED_SESSION=RSNotSaved\nAWG_ADAPTED_SESSION=RS$(touch x)\n'
+                                             'note AWG_ADAPTED_SESSION=RSFixture\n')
+        result = self.run_cloud('kernel')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len((self.root / 'helper-args').read_text().splitlines()), 1)  # No restart.
+        self.assertNotIn('Restarting the Kernel browser', result.stdout)
+        self.assertNotIn('Using the adapted session', result.stdout)
+        self.assertNotIn(self.BINDINGS_LINE, result.stdout)
+        self.assert_address_private(result)
+
+    def test_kernel_adaptation_switches(self):
+        self.kernel_stubs(running_polls=0)
+        self.save_cloud_sessions('RSFixture')
+        for args, env, present, absent in (
+                (('kernel', '--no-adapt'), {}, [], ['--recording-connect-file', '--adapter-deploy', 'requirements-recording']),
+                (('kernel',), {'AWG_ADAPT': 'off'}, [], ['--recording-connect-file', '--adapter-deploy']),
+                (('kernel', '--review'), {}, ['--recording-connect-file', '--adapter-deploy'],
+                 ['--auto-adapt', '--auto-follow', '--adapt-relaunch'])):
+            (self.root / 'helper-args').unlink(missing_ok=True)
+            result = subprocess.run(['/bin/bash', str(KIT / 'awg'), *args], env={**self.env, **env},
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            helper = (self.root / 'helper-args').read_text()
+            for flag in present:
+                self.assertIn(flag, helper, args)
+            for flag in absent:
+                self.assertNotIn(flag, helper, args)
+            self.assertNotIn('Restarting', result.stdout)
+        self.assertIn('Adaptation: review.', result.stdout)
+        self.assertIn('cannot be combined', self.run_awg('kernel', '--review', '--no-adapt').stderr)
+        self.assertIn('options go before the url', self.run_awg('kernel', 'https://example.com', '--review').stderr)
+        self.assertIn('Usage: ./awg kernel', self.run_awg('kernel', '--help').stdout)
+        # Without the tunnel tools no helper runs, so adaptation is off for that run.
+        (self.root / 'helper-args').unlink(missing_ok=True)
+        self.env['AWG_KERNEL_TUNNEL'] = '0'
+        result = self.run_cloud('kernel')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Automatic adaptation is off for this run', result.stdout)
+        self.assertFalse((self.root / 'helper-args').exists())
+
+    def test_kernel_without_a_devtools_address_runs_without_adaptation(self):
+        self.kernel_stubs(running_polls=0)
+        self.save_cloud_sessions('RSFixture')
+        self.env['FIXTURE_ADDRESS'] = ''
+        result = self.run_cloud('kernel')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Automatic adaptation is unavailable for this run', result.stdout)
+        self.assertEqual(list(self.state.glob('kernel-connect.*')), [])
+
+    @unittest.skipUnless(pty is not None, 'needs a pseudo-terminal')
+    def test_kernel_in_a_terminal_waits_through_timeouts_restarts_on_a_marker_and_closes_on_enter(self):
+        # In a terminal the wait is `read -t`. Bash 3.2 returns 1 on a timeout, like end of input, so a timeout
+        # must not be taken for Enter: the command has to keep running until a marker or a newline arrives.
+        self.kernel_stubs()
+        self.save_cloud_sessions('RSFixture', 'RSAdapt1')
+        self.env['AWG_CLOUD_WAIT'] = '3'  # The shortest wait in a terminal (smaller values are raised to 3).
+        master, slave = pty.openpty()
+        out_path, err_path = self.root / 'tty-stdout', self.root / 'tty-stderr'
+        with open(out_path, 'w') as out, open(err_path, 'w') as err:
+            process = subprocess.Popen(['/bin/bash', str(KIT / 'awg'), 'kernel', 'https://example.com/checkout'],
+                                       env=self.env, stdin=slave, stdout=out, stderr=err)
+        os.close(slave)
+
+        def read(name):
+            path = self.root / name
+            return path.read_text() if path.exists() else ''
+
+        def wait_for(condition, seconds=60):
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline:
+                if condition():
+                    return True
+                if process.poll() is not None:
+                    return condition()
+                time.sleep(0.2)
+            return False
+
+        prompt = 'Press Enter to close the Kernel browser'
+        try:
+            self.assertTrue(wait_for(lambda: prompt in out_path.read_text()), err_path.read_text())
+            # (a) Two 3-second timeouts with no input: still running, nothing closed.
+            time.sleep(7)
+            self.assertIsNone(process.poll(), out_path.read_text() + err_path.read_text())
+            self.assertNotIn('Closing the Kernel browser', out_path.read_text())
+            self.assertNotIn(self.BINDINGS_LINE, out_path.read_text())  # Not on the first launch.
+            self.assertNotIn('-X DELETE https://api.onkernel.com/browsers/', read('calls'))
+            # (b) The helper reports an adapted session: one restart on it.
+            with open(self.state / 'helper.log', 'a') as log:
+                log.write('AWG_ADAPTED_SESSION=RSAdapt1\n')
+            self.assertTrue(wait_for(lambda: out_path.read_text().count(prompt) >= 2), out_path.read_text())
+            self.assertIn('(restart 1 of 3)', out_path.read_text())
+            self.assertEqual(out_path.read_text().count(self.BINDINGS_LINE), 1)
+            self.assertEqual(len(read('helper-args').splitlines()), 2)
+            self.assertIn(f'--session {self.state}/sessions/RSAdapt1.json', read('helper-args').splitlines()[1])
+            self.assertIsNone(process.poll())
+            # (c) Enter closes the browser and removes what was registered.
+            os.write(master, b'\n')
+            process.wait(timeout=60)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            os.close(master)
+        stdout, stderr = out_path.read_text(), err_path.read_text()
+        self.assertEqual(process.returncode, 0, stderr)
+        self.assertIn('Closing the Kernel browser', stdout)
+        calls = read('calls')
+        self.assertEqual(calls.count('-X DELETE https://api.onkernel.com/browsers/browser_fixture'), 2)
+        self.assertEqual(calls.count('-X DELETE https://api.onkernel.com/proxies/proxy_fixture'), 2)
+        self.assertEqual(list(self.state.glob('kernel-connect.*')), [])
+        self.assert_address_private(subprocess.CompletedProcess([], 0, stdout, stderr))
+
+    def test_browserbase_adapts_and_restarts_on_the_adapted_session(self):
+        (self.state / 'sandbox.env').write_text('VGS_TENANT=tntFixture\nVGS_CLIENT_ID=fixture\nVGS_CLIENT_SECRET=fixture\n')
+        self.save_cloud_sessions('RSFixture', 'RSAdapt1')
+        # Browserbase reports the browser RUNNING until the second launch's helper has started.
+        curl = self.BROWSERBASE_CURL.replace('wss://connect.example/fixture-cdp-secret', self.CLOUD_ADDRESS).replace(
+            '''  printf '%s' '{"status":"COMPLETED"}' > "$out"''',
+            '''  if [ -f "$FIXTURE_ROOT/stop" ]; then printf '%s' '{"status":"COMPLETED"}' > "$out"; else printf '%s' '{"status":"RUNNING"}' > "$out"; fi''')
+        self.script('curl', curl)
+        self.script('uv', '''
+args="$*"
+if [[ "$args" = *start-proxy-controls.py* ]]; then
+  [ ! -f "$FIXTURE_ROOT/launches" ] || touch "$FIXTURE_ROOT/stop"''' + self.CLOUD_HELPER + '''
+elif [[ "$args" = *build-extension.py* ]]; then
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = --output ]; then printf fixture-zip > "$2"; fi
+    shift
+  done
+elif [[ "$args" = *panel-id.py* ]]; then
+  cat > /dev/null; echo abcdefghijklmnopabcdefghijklmnop
+elif [[ "$args" = *open-tabs.py* ]]; then
+  cat > /dev/null
+elif [[ "$args" = *helper-relay.py* ]]; then
+  cat > /dev/null; exec sleep 30
+else exit 93; fi''')
+        (self.root / 'markers-1').write_text('AWG_ADAPTED_SESSION=RSAdapt1\n')
+        self.env.update(BROWSERBASE_API_KEY='fixture-browserbase-key', AWG_CLOUD_WAIT='1', AWG_CLOUD_POLL='1')
+        result = self.run_cloud('browserbase', 'https://example.com/checkout')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        helpers = (self.root / 'helper-args').read_text().splitlines()
+        self.assertEqual(len(helpers), 2)
+        self.assertRegex(helpers[0], r'--recording-connect-file \S+/browserbase-connect\.\d+ --adapter-deploy '
+                                     r'--kit-wrapper \S+/awg --auto-adapt --auto-follow --adapt-relaunch$')
+        self.assertIn(f'--session {self.state}/sessions/RSAdapt1.json', helpers[1])
+        self.assertIn('Restarting the Browserbase browser on session RSAdapt1 (restart 1 of 3)', result.stdout)
+        self.assertEqual(result.stdout.count(self.BINDINGS_LINE), 1)
+        self.assertGreater(result.stdout.index(self.BINDINGS_LINE), result.stdout.index('(restart 1 of 3)'))
+        self.assertEqual(set((self.root / 'connect-modes').read_text().split()), {'-rw-------'})
+        self.assertEqual(set((self.root / 'connect-contents').read_text().split()), {self.CLOUD_ADDRESS})
+        self.assertEqual(list(self.state.glob('browserbase-connect.*')), [])
+        calls = (self.root / 'calls').read_text()
+        self.assertEqual(calls.count('-X DELETE https://api.browserbase.com/v1/certificates/cert-fixture'), 2)
+        self.assert_address_private(result)
+        # --no-adapt: no recorder, no connect file.
+        (self.root / 'helper-args').unlink()
+        (self.root / 'launches').unlink()
+        result = self.run_cloud('browserbase', '--no-adapt')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('--recording-connect-file', (self.root / 'helper-args').read_text())
+        self.assertNotIn('--adapter-deploy', (self.root / 'helper-args').read_text())
+        # Card autofill does not depend on adaptation: on by default, --no-autofill turns it off.
+        self.assertNotIn('--no-card-autofill', (self.root / 'helper-args').read_text())
+        self.assertIn('Card autofill: the Control Panel fills', result.stdout)
+        (self.root / 'helper-args').unlink()
+        result = self.run_cloud('browserbase', '--no-adapt', '--no-autofill')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('--no-card-autofill', (self.root / 'helper-args').read_text())
+        self.assertNotIn('Card autofill:', result.stdout)
+        self.assertIn('Usage: ./awg browserbase [--no-adapt | --review] [--no-autofill] [url]',
+                      self.run_awg('browserbase', '--help').stdout)
 
     def test_browserbase_rejects_unusable_proxy_details_before_calling_any_api(self):
         (self.state / 'sandbox.env').write_text('VGS_TENANT=tntFixture\nVGS_CLIENT_ID=fixture\nVGS_CLIENT_SECRET=fixture\n')
@@ -641,6 +1217,48 @@ else exit 93; fi''')
         self.assertNotIn('fixture-proxy-secret', refused.stdout + refused.stderr)
         self.assertIn('-X DELETE https://api.browserbase.com/v1/certificates/cert-fixture', (self.root / 'calls').read_text())
         self.assertEqual([path.name for path in self.state.glob('browserbase*')], ['browserbase-key'])
+
+    def test_session_adapter_option_names_the_adapter_and_is_validated(self):
+        (self.state / 'sandbox.env').write_text('VGS_TENANT=tntFixture\nVGS_CLIENT_ID=fixture\nVGS_CLIENT_SECRET=fixture\n')
+        self.script('curl', '''
+out=""
+args="$*"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) shift; out="$1" ;;
+    @*) cp "${1#@}" "$FIXTURE_ROOT/session-request" ;;
+  esac
+  shift
+done
+if [[ "$args" = *openid-connect/token* ]]; then
+  printf '%s' '{"access_token":"fixture-token"}'
+elif [[ "$args" = *sandbox.vgsapi.com/cards* ]]; then
+  printf '%s' '{"data":{"id":"CRFixture","attributes":{"pan_alias":"tok_fixture_pan","cvc_alias":"tok_fixture_cvc","bin":"411111"}}}' > "$out"
+  printf 201
+elif [[ "$args" = *sandbox.vgsapi.com/reveal-sessions* ]]; then
+  printf '%s' '{"data":{"id":"RSAdapted","attributes":{"expires_at":"2099-01-01T00:00:00Z","allowed_hosts":["shop.example","pay.example"]}}}' > "$out"
+  printf 201
+else exit 94; fi''')
+        # The argv the helper's automatic adaptation uses; stdin is closed.
+        result = self.run_awg('session', '--adapter', 'ADfixture1', 'shop.example,pay.example')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        attributes = json.loads((self.root / 'session-request').read_text())['data']['attributes']
+        self.assertEqual((attributes['adapter'], attributes['allowed_hosts']), ('ADfixture1', ['shop.example', 'pay.example']))
+        self.assertEqual(result.stdout.count('"id": "RSAdapted"'), 1)
+        self.assertTrue((self.state / 'sessions/RSAdapted.json').exists())
+        # Without --adapter the request names none, exactly as before.
+        self.assertEqual(self.run_awg('session', 'shop.example').returncode, 0)
+        self.assertNotIn('adapter', json.loads((self.root / 'session-request').read_text())['data']['attributes'])
+        (self.root / 'session-request').unlink()
+        for args, message in ((('--adapter', 'not-an-id'), 'begins with AD'), (('--adapter',), 'needs an adapter ID'),
+                              (('--text', '--adapter', 'ADfixture1'), 'a --text session cannot use one'),
+                              (('--nope',), 'unknown option for session'),
+                              # An option after the hosts is never ignored silently.
+                              (('pay.example.com', '--adapter', 'ADfixture1'), 'options go before the hosts')):
+            refused = self.run_awg('session', *args)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn(message, refused.stderr)
+        self.assertFalse((self.root / 'session-request').exists())
 
     def test_text_session_omits_cards_and_preserves_the_checkout_session(self):
         (self.state / 'sandbox.env').write_text('VGS_TENANT=tntFixture\nVGS_CLIENT_ID=fixture\nVGS_CLIENT_SECRET=fixture\n')

@@ -44,6 +44,8 @@ For response redaction, bind a Sandbox `route.response` function to the test hos
 
 Give the agent the session's stand-ins, never a real card or the vault aliases. VGS replaces the stand-ins on the way to an approved destination. The Control Panel shows them, and the saved session file has them under `data.attributes.cards`.
 
+`./awg browser-use` (local and `--cloud`) starts with the Control Panel's card autofill off, because the agent types the card itself and would otherwise type into a field the panel already filled. To let the panel fill the stand-ins instead, start it with `AWG_AUTOFILL=on ./awg browser-use` and do not have the agent type the card. Autofill never submits.
+
 Pass them through Browser Use's `sensitive_data`, so the agent types them with `type_secret(…)` and they stay out of its output and results:
 
 ```python
