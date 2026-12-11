@@ -19,6 +19,7 @@ let state = {mode: "unavailable", canControl: false, availableModes: []};
 
 function render() {
     globalThis.renderTestRecording?.(state, busy);
+    renderCardFill();
     renderAccount();
     globalThis.renderGateway?.(state);
     globalThis.renderCertificate?.(state);
@@ -134,6 +135,17 @@ useSession.addEventListener("click", () => request({type: "selectSession", sessi
 document.getElementById("refresh-sessions").addEventListener("click", () => request({type: "refreshSessions"}));
 document.getElementById("load-pac").addEventListener("click", () => request({type: "getPac"}));
 document.addEventListener("DOMContentLoaded", () => request({type: "refreshSessions"}));
+// Stand-in card fill: the toggle (kept by the worker in extension storage) and an explicit Fill card.
+function renderCardFill() {
+    const toggle = document.getElementById("card-autofill");
+    toggle.checked = state.cardAutofill === true;
+    toggle.disabled = busy || !state.catalogAvailable;
+    document.getElementById("fill-card").disabled = busy || !state.catalogAvailable;
+    document.getElementById("fill-card-status").textContent = state.fillResult?.line
+        || (state.catalogAvailable && state.cardAutofill === false ? "Automatic fill is off." : "");
+}
+document.getElementById("card-autofill").addEventListener("change", event => request({type: "setCardAutofill", enabled: event.target.checked}));
+document.getElementById("fill-card").addEventListener("click", () => request({type: "fillCard"}));
 
 function renderAccount() {
     const account = state.account;

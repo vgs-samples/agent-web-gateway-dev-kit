@@ -102,4 +102,43 @@ class McpProtocolTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(invalid.is_error)
 
 
+class HelperSwitchTests(unittest.TestCase):
+    """The helper's CatalogServer keywords, without starting a server (no MCP dependencies needed)."""
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location('start_proxy_controls', Path(__file__).with_name('start-proxy-controls.py'))
+        cls.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.module)
+
+    def args(self, **values):
+        from types import SimpleNamespace
+        base = dict(adapter_deploy=False, auto_adapt=False, auto_record_url=None, auto_follow=False,
+                    adapt_relaunch=False, no_card_autofill=False)
+        return SimpleNamespace(**{**base, **values})
+
+    def test_card_autofill_is_passed_only_when_turned_off(self):
+        options = self.module.catalog_server_options
+        everything = {'adapter_deploy', 'auto_adapt', 'auto_record_url', 'auto_follow', 'recording_connect_file',
+                      'adapt_relaunch', 'card_autofill'}
+        self.assertEqual(options(self.args(), None, everything), {})  # Default: the CatalogServer's own (on).
+        self.assertEqual(options(self.args(no_card_autofill=True), None, everything), {'card_autofill': False})
+        self.assertEqual(options(self.args(auto_adapt=True, no_card_autofill=True), None, everything),
+                         {'adapter_deploy': True, 'auto_adapt': True, 'card_autofill': False})
+        # A CatalogServer without the keyword: refused only when the switch was given.
+        older = everything - {'card_autofill'}
+        self.assertEqual(options(self.args(), None, older), {})
+        with self.assertRaisesRegex(ValueError, r'does not support --no-card-autofill yet\. Update the kit\.'):
+            options(self.args(no_card_autofill=True), None, older)
+        with self.assertRaisesRegex(ValueError, r'--adapt-relaunch'):
+            options(self.args(auto_adapt=True, adapt_relaunch=True), None, everything - {'adapt_relaunch'})
+
+    def test_the_real_catalog_server_signature(self):
+        # Fails until the CatalogServer accepts card_autofill, so a kit with the launcher change but not the
+        # panel change is caught here instead of at a developer's start.
+        import inspect
+        from session_catalog import CatalogServer
+        self.assertIn('card_autofill', inspect.signature(CatalogServer).parameters)
+
+
 if __name__ == '__main__': unittest.main()

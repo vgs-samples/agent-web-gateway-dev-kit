@@ -17,7 +17,7 @@ Before drafting, the kit looks for an adapter that already covers the checkout: 
   - `needs-function`: the frame encrypts the card in the browser; nothing deployed.
   - `needs-review`: nothing deployed, because the evidence does not meet every automatic condition: all card requests go to exactly one host, which is not a known replay, analytics or error-tracking host; each was sent by the frame with the card fields, a frame of the same origin, or a page that contains that card frame (`frameCardRelation` self, same-origin or ancestor; an unrelated frame needs review, and an unknown one waits for the finished recording); no encrypted-looking field was sent next to the stand-ins; and the profile's confidence is not low. The message names the condition. Review the draft (its `warnings` list the same reasons) and deploy it from the panel or with `adapter_deploy`.
   - `deploy-stopped`: a deployment began and stopped (a blocking destination, a rejected or overlapping binding, a failed dry run, or the helper closing). It is final and not retried; the message names the step. `failed` is used only for problems before any gateway call.
-  - `no-card-traffic`: no request carried the stand-ins.
+  - `no-card-traffic`: no request carried the stand-ins. When a request carried a different card-like number, `cardLikeHosts` lists the hosts that received it (at most 5, never the number) and the message says to type the stand-ins shown in the Control Panel for the session instead. Not final: the next recording decides again.
   - `unchanged`: this evidence was already adapted, or the session already runs that adapter with those hosts.
   - `unconfirmed` or `failed`: stopped; the message names the condition. `unconfirmed` also covers a session creation VGS has not confirmed yet; refresh the session list before creating one by hand.
 
@@ -26,6 +26,14 @@ Before drafting, the kit looks for an adapter that already covers the checkout: 
 - **Review (`./awg start --review`, or `./awg adapt --review`).** Only recordings the developer starts are recorded, and they are only drafted. The developer deploys from the panel's **Deploy** button, or asks you to run the loop below and `adapter_deploy`. `adapter_auto` is off in this mode.
 
 In both modes the MCP companion gets only the adapter tools' write access (`adapter_deploy`, and `adapter_auto` in automatic mode); `./awg adapt` does not pass `--mcp-write`, so `gateway_write` cannot create or change resources.
+
+### Type the stand-ins, not a card
+
+The kit recognizes a checkout only by the session's stand-ins: the first payment attempt on an unknown checkout must be made with the stand-in card number and security code that the Control Panel shows for the selected session. A real card number, or another session's stand-ins, is not recognized, nothing is deployed, and the store usually refuses the payment. When that happens, the result is `no-card-traffic` with a message such as "A card-like number was sent to pay.example, but it was not this session's stand-in. Type the stand-in card number and security code shown in the Control Panel for session RS…, not a real card number, then try the payment again. Nothing was deployed." The number itself is never shown or saved, and nothing is kept for that recording. Retry the payment with the stand-ins.
+
+### Cloud browsers
+
+`./awg kernel` and `./awg browserbase` adapt the same way in Sandbox, with the same `--no-adapt`, `AWG_ADAPT=off` and `--review` options before the url; running either in Sandbox is the developer's authorization for automatic Sandbox adapter deployment. The local helper's recorder attaches to the cloud browser through the provider's DevTools address, which the launcher keeps in a private file (mode 600) and never puts on a command line or in output. A cloud browser's route is fixed when it is created, so after `adapted` the launcher closes the cloud browser and starts a new one on the fresh session at the same starting page, at most 3 times per run. The restart loses the cart, cookies and any agent connection, and the live view link and provider session ID change: reconnect the agent with the new details. The recorder is one more DevTools client on the cloud browser. Kernel needs its CLI and `websocat` for adaptation; without them the run continues unadapted. Browser Use Cloud (`./awg browser-use --cloud`) is not adapted. None of this has been verified in a Sandbox run with Kernel or Browserbase yet.
 
 ## What only a Sandbox run can establish
 

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -253,7 +254,7 @@ def _text(value, limit=ADAPT_TEXT):
     return value[:limit] if isinstance(value, str) else None
 
 
-def adapt_summary(result, environment, deploy_flag):
+def adapt_summary(result, environment, deploy_flag, relaunch=False):
     """Panel view of a profile and draft: no function source, bodies, inputs or stand-ins."""
     profile = (result.get('profile') or {}).get('profile') or {}
     bundle = (result.get('draft') or {}).get('bundle') or {}
@@ -307,6 +308,8 @@ def adapt_summary(result, environment, deploy_flag):
         'bundleSha256': digest if isinstance(digest, str) and re.fullmatch(r'[a-f0-9]{64}', digest) else None,
         'edited': drafted.get('edited') is True,
         'deployEnabled': not reasons, 'deployReason': reasons[0] if reasons else None,
+        # Cloud browser: the session cannot be switched here; the launcher restarts the browser on a new one.
+        'relaunch': bool(relaunch),
     }
 
 
@@ -325,7 +328,8 @@ def deploy_summary(result):
 class CatalogServer:
     def __init__(self, session_path, catalog=None, profiles=None, file_picker=None, recording=None,
                  recording_browser_url=None, captures_directory=None, repair_policy=None,
-                 adapter_deploy=False, auto_adapt=False, auto_record_url=None, adapt_workflow=None, auto_follow=False):
+                 adapter_deploy=False, auto_adapt=False, auto_record_url=None, adapt_workflow=None, auto_follow=False,
+                 recording_connect_file=None, adapt_relaunch=False, card_autofill=True):
         initial = catalog or Catalog(session_path)
         if profiles is None:
             settings = KIT / ".proxy-controls.json"
@@ -491,6 +495,8 @@ class CatalogServer:
         # deployment needs --adapter-deploy, and automatic adaptation needs --auto-adapt.
         self.adapter_deploy, self.auto_adapt = bool(adapter_deploy), bool(auto_adapt)
         self.auto_follow = self.auto_adapt and bool(auto_follow)  # Follow mode needs automatic adaptation.
+        # Cloud browser (Kernel, Browserbase): the launcher restarts it on the fresh session after an adaptation.
+        self.adapt_relaunch, self.relaunch_announced = bool(adapt_relaunch), set()
         self.adapt_workflows, self.adapt_jobs, self.adapt_lock = {}, {}, threading.Lock()
         if adapt_workflow is None:
             def adapt_workflow(environment):
@@ -505,7 +511,10 @@ class CatalogServer:
             captures_directory, profile=getattr(initial.operations, 'capture_profile', None),
             repair=self.repair.automatic if repair_policy else None,
             adapt=self.automatic_adapt if auto_adapt else None, adapt_cancel=self.cancel_adapt if auto_adapt else None,
-            auto_start=auto_record_url, auto_follow=self.auto_follow)
+            auto_start=auto_record_url, auto_follow=self.auto_follow, connect_file=recording_connect_file,
+            relaunch=self.adapt_relaunch, on_terminal=self.announce_adapted if self.adapt_relaunch else None,
+            # The private helper log: one line per change of the recorder's state or automatic result.
+            log=self.recorder_log if auto_adapt else None)
         self.server.daemon_threads = True
         self.config = {'url': f'http://127.0.0.1:{self.server.server_port}', 'token': token, 'environments': True, 'environment': registry.default}
         if self.auto_adapt:
@@ -514,8 +523,36 @@ class CatalogServer:
         if self.auto_follow:
             # ...and keeps a follow recording running across every tab for the session the panel has selected.
             self.config['autoFollow'] = True
+        if self.adapt_relaunch:
+            # The worker never selects a fresh session: the launcher restarts the cloud browser on it.
+            self.config['adaptRelaunch'] = True
+        # The default for the panel's "Fill the stand-in card automatically" toggle (--no-card-autofill turns it off).
+        self.config['cardAutofill'] = bool(card_autofill)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
+
+    @staticmethod
+    def recorder_log(line, out=None):
+        """The recorder's state lines go to stdout, which the kit sends to the private helper log."""
+        print(line, file=out or sys.stdout, flush=True)
+
+    def announce_adapted(self, result, run, out=None):
+        """Relaunch mode: tell the launcher once, on stdout, which fresh session a follow capture was adapted onto.
+
+        Exactly `AWG_ADAPTED_SESSION=RS…`, flushed, once per result, only for an 'adapted' follow result whose
+        session differs from the recording's own. Nothing else of the result is printed."""
+        if not self.adapt_relaunch or not isinstance(result, dict) or result.get('status') != 'adapted':
+            return
+        if not run.get('follow'):
+            return
+        sid = (result.get('session') or {}).get('id')
+        if not isinstance(sid, str) or not re.fullmatch(r'RS[A-Za-z0-9]+', sid) or sid == run.get('sessionId'):
+            return
+        key = (run.get('captureId'), sid)
+        if key in self.relaunch_announced:
+            return
+        self.relaunch_announced.add(key)
+        print(f'AWG_ADAPTED_SESSION={sid}', file=out or sys.stdout, flush=True)
 
     def card_session(self, environment, sid):
         """Whether the saved session holds a card-number stand-in (formats only; values are never read out)."""
@@ -577,7 +614,7 @@ class CatalogServer:
         profile = self.adapt_call(environment, 'profile', options['captureId'])
         draft = self.adapt_call(environment, 'draft', options['captureId'], name=name)
         return adapt_summary({'captureId': options['captureId'], 'profile': profile, 'draft': draft},
-                             environment, self.adapter_deploy)
+                             environment, self.adapter_deploy, self.adapt_relaunch)
 
     def adapt_deploy(self, environment, options):
         if not self.adapter_deploy:

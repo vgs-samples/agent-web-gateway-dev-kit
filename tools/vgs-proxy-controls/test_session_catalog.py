@@ -489,4 +489,81 @@ class FollowRouteTests(unittest.TestCase):
         finally: server.close()
 
 
+class RelaunchTests(unittest.TestCase):
+    """Cloud browsers: relaunch mode wiring and the launcher's marker line."""
+    setUp, tearDown = CatalogTests.setUp, CatalogTests.tearDown
+
+    def server(self, **options):
+        return module.CatalogServer(None, catalog=self.catalog, recording=Mock(), auto_adapt=True, auto_follow=True,
+                                    adapt_workflow=lambda env: FakeWorkflow(env, []), **options)
+
+    def test_marker_once_only_in_relaunch_mode_and_only_for_a_different_session(self):
+        import io
+        adapted = {'status': 'adapted', 'session': {'id': 'RSNEW', 'allowedHosts': ['pay.invalid']},
+                   'adapter': {'id': 'ADx', 'name': 'x'}}
+        run = {'captureId': 'CAP' + 'a' * 32, 'sessionId': 'RSFIRST', 'follow': True}
+        server = self.server(adapt_relaunch=True)
+        try:
+            self.assertTrue(server.config['adaptRelaunch'])
+            out = io.StringIO()
+            server.announce_adapted(adapted, run, out=out)
+            server.announce_adapted(adapted, run, out=out)
+            for result, other in ((adapted, {**run, 'sessionId': 'RSNEW'}), ({**adapted, 'status': 'unchanged'}, run),
+                                  ({**adapted, 'session': {'id': 'RS bad;echo'}}, run), (adapted, {**run, 'follow': False}),
+                                  ({**adapted, 'session': None}, run)):
+                server.announce_adapted(result, other, out=out)
+            self.assertEqual(out.getvalue(), 'AWG_ADAPTED_SESSION=RSNEW\n')
+        finally: server.close()
+        server = self.server()
+        try:
+            out = io.StringIO()
+            server.announce_adapted(adapted, run, out=out)
+            self.assertEqual(out.getvalue(), '', 'never without --adapt-relaunch')
+            self.assertNotIn('adaptRelaunch', server.config)
+        finally: server.close()
+
+    def test_relaunch_and_connect_file_reach_the_recorder_and_the_summary(self):
+        connect = Path(self.root.name) / 'connect'
+        server = module.CatalogServer(None, catalog=self.catalog, auto_adapt=True, auto_follow=True, adapt_relaunch=True,
+                                      recording_connect_file=connect, adapt_workflow=lambda env: FakeWorkflow(env, []))
+        try:
+            self.assertEqual(server.recording.connect_file, connect)
+            self.assertTrue(server.recording.relaunch)
+            self.assertEqual(server.recording.on_terminal, server.announce_adapted)
+            self.assertTrue(server.recording.status()['adaptRelaunch'])
+            self.assertNotIn(str(connect), json.dumps(server.config))
+        finally: server.close()
+        summary = module.adapt_summary({'captureId': 'CAP' + 'a' * 32, 'profile': {}, 'draft': {}}, 'sandbox', True, True)
+        self.assertIs(summary['relaunch'], True)
+
+
+class CardAutofillTests(unittest.TestCase):
+    """Stand-in card fill: the manifest declares the content script, and the helper bakes the default."""
+    setUp, tearDown = CatalogTests.setUp, CatalogTests.tearDown
+
+    def test_manifest_declares_the_fill_script_in_all_frames_without_new_permissions(self):
+        from session_proxy_extension import write_extension
+        for managed in (False, True):
+            folder = Path(self.root.name) / f'extension-{managed}'
+            write_extension(folder, 'https://sandbox.vgsapi.io/reveal-sessions/RSFIXTURE.pac', {},
+                            {'scheme': 'http', 'host': '127.0.0.1', 'port': 9}, None, session_id='RSFIXTURE',
+                            expires_at='2099-01-01T00:00:00Z',
+                            catalog={'url': 'http://127.0.0.1:1', 'token': 'fixture', 'cardAutofill': False}, managed_route=managed)
+            manifest = json.loads((folder / 'manifest.json').read_text())
+            self.assertEqual(manifest['content_scripts'], [{'matches': ['http://*/*', 'https://*/*'], 'js': ['fill-card.js'],
+                                                            'all_frames': True, 'run_at': 'document_idle'}])
+            self.assertNotIn('scripting', manifest['permissions'])
+            self.assertNotIn('tabs', manifest['permissions'])
+            self.assertTrue((folder / 'fill-card.js').is_file())
+            self.assertIn('"cardAutofill": false', (folder / 'background.js').read_text())
+
+    def test_card_autofill_keyword_defaults_on(self):
+        server = module.CatalogServer(None, catalog=self.catalog, recording=Mock())
+        try: self.assertIs(server.config['cardAutofill'], True)
+        finally: server.close()
+        server = module.CatalogServer(None, catalog=self.catalog, recording=Mock(), card_autofill=False)
+        try: self.assertIs(server.config['cardAutofill'], False)
+        finally: server.close()
+
+
 if __name__ == '__main__': unittest.main()

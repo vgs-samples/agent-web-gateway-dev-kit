@@ -199,6 +199,49 @@ function inputs. This panel is read-only.
 
 ## Use
 
+### Fill the stand-in card
+
+The panel fills the selected session's stand-in card into checkout card fields, so
+you do not copy and paste it. It fills the stand-in card number and the stand-in
+security code. It does not fill an expiry date or a cardholder name, because the
+panel does not hold them; enter those yourself.
+
+**Fill the stand-in card automatically**, next to the session aliases in Browser
+Settings, is on by default. Start the kit with `--no-autofill` (or set
+`AWG_AUTOFILL=off`) to make it off by default; the toggle you set wins. While it is
+on, a card field is filled when all of these hold:
+
+- you have clicked or typed on that tab's page;
+- the browser's route goes through the session (PAC or session proxy, or a cloud
+  browser's own route); otherwise the panel says the browser is not routed through
+  the session;
+- the field is one a person can see: shown, not transparent, at least 10 by 10
+  pixels, on screen (not scrolled away, clipped or covered, where the browser can
+  tell), in the tab in front. It is filled when it becomes visible, not when the page
+  loads.
+
+**Fill card** fills the card fields of the web tab you used last, once, even while
+the toggle is off and in any route; it skips the screen and click checks, not the
+size and visibility ones. A line under them says what happened, for example "Filled
+the card number and security code on HOST" or "No card field found on HOST".
+
+It fills only an empty card field. A field it filled is updated when you switch to a
+new session, so the new stand-ins replace the old ones, also when the page has added
+spaces to the number. When you type or paste into a filled field, your input
+replaces the stand-in and the field stays yours. It never touches other fields,
+never clicks, never submits and never sends key presses. It fills nothing without
+an active card session; a browsing (text) session has no card to fill. If the local
+helper does not answer, it tries again after about half a minute.
+
+Not filled: an expiry date or cardholder name; a card number split across several
+boxes; a security code in a password-type field; fields inside a shadow root; fields
+in `about:blank`, `srcdoc` or `blob:` frames. Fields that react only to key presses
+may not accept the value (not yet verified).
+
+Limit: a page you have used that shows a visible card field receives the session's
+stand-in, and can read it. A stand-in is useless outside the session's proxy and
+allowed hosts, and no real card number ever reaches the panel.
+
 ### Automatic test recording
 
 In the **Recording** tab, enter a merchant address and click **Start test**.
@@ -288,6 +331,20 @@ is on: watching this browser for checkouts**, with **Pause** (or **Resume** whil
 paused) and the latest result. Anything it deploys goes to the Sandbox tenant;
 nothing is submitted. The **Recording** tab shows the same and more detail.
 
+If the line says **on, but not watching yet**, it gives the reason: for example
+the browser is not reachable yet, the panel has not reported a session, or the
+selected session has no card stand-in. **No web page is open in this browser yet**
+means the recorder is attached but has no web page to watch. **Latest:** shows the
+newest check, including "type the session's stand-in card", "waiting for the
+security code" and errors, not only final results. When a card number that is not
+the session's stand-in was sent, the panel says so and names the host: enter the
+stand-in card shown in Browser Settings instead.
+
+The helper also writes one line to its private log whenever the recorder's state
+or result changes: the time, the state and reason, the recording ID, counts of
+requests, request bodies, hosts, frames and pages, and the result and its message.
+It never writes request bodies, stand-ins or proxy details.
+
 Results you may see:
 
 - **An adapter that already existed for this checkout is used. Nothing new was
@@ -350,6 +407,40 @@ A deployment attempt that stops is reported and never retried.
 An automatic check that fails never stops or changes the recording. Each recording
 is adapted at most once. A repeated check reports that nothing changed. Automatic
 mode is available only in Sandbox and never submits a payment.
+
+### Cloud browsers (Kernel and Browserbase)
+
+Automatic adaptation also works when the kit browser is a Kernel or Browserbase
+cloud browser. The helper still runs on your computer. It records the cloud
+browser through that browser's DevTools connection, whose address the kit keeps
+in a private file. The address controls the browser, so the panel, the helper's
+status and the saved recordings never show it. Until the cloud browser is ready,
+the panel says so and keeps trying.
+
+A cloud browser cannot switch to another session from the panel. When a checkout
+is adapted, the panel does not select the fresh session. It says that the cloud
+browser is restarting on the new session, and the kit restarts it in the terminal.
+Open the new live-view link printed in the terminal, go back to the checkout and
+enter the new session's stand-in card. Nothing is submitted for you; whether the
+payment is accepted is shown only by the checkout itself.
+
+Kernel's panel reaches the helper through the kit's SSH tunnel; Browserbase's
+panel reaches it through the kit's relay over the DevTools connection. Pause and
+resume work the same way in both. Browser Use Cloud is unchanged.
+
+The kit announces an adaptation only after it has saved that checkout's recording,
+or after 30 seconds at most, so the restart does not lose it. If the cloud browser
+refuses the recorder's connection, the kit waits longer between attempts, up to a
+minute, and tries again at once when the browser is restarted.
+
+Not yet confirmed with each provider:
+
+- Whether the provider accepts the recorder as one more DevTools client next to
+  the kit's own connections and any agent you connect.
+- How long a new tab or popup waits at its start. The recorder attaches to each new
+  tab and lets it continue over the provider's connection, so every new tab waits
+  for at least one round trip to your computer.
+- How quickly request and response bodies arrive over the provider's connection.
 
 To record a selected tab for Claude or another assistant, follow [MCP setup](mcp.md).
 Start the helper with `--enable-mcp` and launch the dedicated browser with local

@@ -72,6 +72,29 @@ To save a proxy, open **Egress proxy** in the panel's new-session form and choos
 | Control Panel | Loaded, with the local helper | Loaded and opened in a tab, with the local helper reached through the kit's relay |
 | Route switching | In the panel | Not available. Browserbase sets the browser's route, so the browser stays on the session it started with |
 | Recording | In the panel | Not verified in a Browserbase browser. Browserbase keeps its own session replay |
+| Automatic adaptation | On in Sandbox | On in Sandbox; the browser is restarted on the adapted session. Not verified yet. See [Automatic adaptation](#automatic-adaptation) |
+
+## Card autofill
+
+The Control Panel fills the session's stand-in card number and security code into checkout forms in the Browserbase browser. It never submits. If your agent types the card itself, start with `./awg browserbase --no-autofill [url]` (or `AWG_AUTOFILL=off`), with or without `--no-adapt`; the panel's toggle can also turn it off.
+
+## Automatic adaptation
+
+In Sandbox, `./awg browserbase` adapts checkouts automatically, as `./awg start` does. The local helper attaches a recorder to the Browserbase browser. When you reach a checkout whose card fields sit in a payment frame, the helper drafts an adapter, deploys it to your Sandbox tenant, and creates a new session that uses it. Because Browserbase fixes the browser's route when it is created, the launcher then closes the Browserbase browser and starts a new one on that session, at the same starting page, and prints the new live view link and Browserbase session ID. Nothing is submitted. Pause adaptation in the Control Panel.
+
+- `./awg browserbase --no-adapt [url]` or `AWG_ADAPT=off ./awg browserbase` turns it off for the run. Use it when nothing may change in the tenant.
+- `./awg browserbase --review [url]` records and proposes an adapter, but deploys nothing until you approve it in the Control Panel. The browser is not restarted.
+- Options go before the url. Outside Sandbox, nothing is adapted.
+
+Limits:
+
+- The new browser starts empty. The cart, cookies, sign-ins and any agent connected to the old browser are lost, and the live view link and Browserbase session ID change. Connect your agent again with the new details.
+- New bindings can take up to two minutes to take effect: wait until then before entering the card again. The Control Panel shows the reveal count for the session. The restart does not wait for them, so the new browser is often up first; a card entered too soon goes out with its stand-ins unrevealed and is declined.
+- The launcher restarts the browser at most 3 times in a run. After that it says so, and you run `./awg browserbase` again to use the newer session.
+- Run from a terminal, the command does not ask Browserbase whether the browser is still open (as before automatic adaptation): a browser Browserbase closed is noticed only when you press Enter.
+- The recorder is one more DevTools client on the Browserbase browser, alongside any agent you connect.
+- The connect address contains your API key and controls the browser. The launcher writes it to a private file (mode 600) in the kit's state folder, never to a command line, the output or the helper log, and removes it when the browser closes. If Browserbase returns no connect address, the launcher says adaptation is unavailable for the run and continues without it.
+- This has not been verified in a Sandbox run with Browserbase yet.
 
 ## In your own code
 

@@ -1,5 +1,6 @@
 """Panel-owned recording lifecycle; does not require an MCP client or account access."""
 import asyncio
+import json
 from copy import deepcopy
 import inspect
 from pathlib import Path
@@ -10,7 +11,7 @@ import uuid
 from urllib.parse import urlsplit, urlunsplit
 
 from capture_preferences import har_recording_filter
-from mcp_capture import BrowserCapture
+from mcp_capture import BrowserCapture, BrowserNotReady
 
 
 class RecordingError(ValueError):
@@ -43,8 +44,16 @@ class TestRecording:
 
     def __init__(self, endpoint, directory, *, browser_factory=BrowserCapture, url_filter=None, profile=None, repair=None,
                  adapt=None, adapt_cancel=None, auto_start=None, adapt_interval=3, adapt_max_interval=30,
-                 auto_follow=False, follow_max_age=600):
+                 auto_follow=False, follow_max_age=600, connect_file=None, relaunch=False, on_terminal=None, log=None):
         self.endpoint, self.directory = endpoint, Path(directory)
+        # A cloud browser (Kernel, Browserbase): its DevTools address is read from this file at every attach.
+        self.connect_file = Path(connect_file) if connect_file else None
+        # Relaunch mode: the launcher restarts the cloud browser on a fresh session; on_terminal(result, run) is told
+        # of every final automatic result (it prints the launcher's marker).
+        self.relaunch, self.on_terminal = bool(relaunch), on_terminal
+        self.attach_backoff = {'delay': 0, 'nextAt': 0, 'identity': None}  # Cloud-browser attach retries.
+        # log(line): one line per change of state, reason or automatic result (the private helper log).
+        self.log, self.log_signature = log, None
         self.profile = Path(profile) if profile else None
         self.repair = repair
         self.repair_tasks = set()
@@ -95,7 +104,9 @@ class TestRecording:
             if self.auto_follow:
                 value['followMode'] = {'paused': self.follow_paused, 'reason': self.follow_reason,
                                        'sessionId': (self.follow_target or {}).get('sessionId')}
-        if not self.endpoint and self.profile and not (self.profile / 'DevToolsActivePort').is_file():
+            if self.relaunch:
+                value['adaptRelaunch'] = True  # The panel never switches sessions; the launcher restarts the browser.
+        if not self.endpoint and not self.connect_file and self.profile and not (self.profile / 'DevToolsActivePort').is_file():
             value['setupRequired'] = 'Relaunch this test browser with recording support. Its current launch has no recording connection.'
         return value
 
@@ -103,7 +114,38 @@ class TestRecording:
         with self.lock:
             self.snapshot.update(values)
 
+    @staticmethod
+    def _log_text(value, limit=300):
+        return json.dumps(re.sub(r'[\x00-\x1f\x7f]+', ' ', str(value))[:limit]) if value else '-'
+
+    def _log_state(self):
+        """One line to the helper log when the recorder's state, reason or automatic result changes (never per tick).
+        Counts only: no bodies, stand-ins, connect addresses or proxy details. Runs on the recorder's loop."""
+        if not self.log: return
+        with self.lock:
+            state, recording = self.snapshot.get('state'), self.snapshot.get('recording')
+            capture = self.snapshot.get('captureId') if recording else None
+            adapt = dict(self.snapshot.get('adapt') or {})
+        status, message = adapt.get('status'), adapt.get('message')
+        signature = (state, self.follow_paused, self.follow_reason, capture, status, message)
+        if signature == self.log_signature: return
+        self.log_signature = signature
+        record = self.browser.recording if self.browser else None
+        entries = list(record['har']['log']['entries']) if record else []
+        hosts = {urlsplit((e.get('request') or {}).get('url', '')).hostname for e in entries} - {None}
+        line = (f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} recorder state={state or '-'} "
+                f"paused={'yes' if self.follow_paused else 'no'} reason={self._log_text(self.follow_reason)} "
+                f"capture={capture or '-'} entries={len(entries)} "
+                f"bodies={sum(1 for e in entries if 'postData' in (e.get('request') or {}))} hosts={len(hosts)} "
+                f"frames={len((record or {}).get('frames') or {})} pages={len((record or {}).get('pages') or {})} "
+                f"result={status or '-'} message={self._log_text(message)}")
+        try: self.log(line)
+        except Exception: pass
+
     async def recorder(self):
+        if self.browser is None and self.connect_file:
+            self.browser = self.browser_factory('http://127.0.0.1:9222', self.directory, url_filter=self.url_filter,
+                                                connect_file=self.connect_file)
         if self.browser is None:
             endpoint = self.endpoint
             if not endpoint and self.profile:
@@ -205,11 +247,14 @@ class TestRecording:
                 break
             self.update(entries=len(record['har']['log']['entries']), omittedRequests=meta['omittedRequests'],
                         excludedRequests=meta['excludedRequests'], bodyErrors=meta['bodyErrors'],
-                        checkpointError=bool(meta.get('checkpointError')))
+                        checkpointError=bool(meta.get('checkpointError')),
+                        # Follow mode: how many web pages are attached (0: nothing to watch yet).
+                        **({'pages': len(record.get('pages') or {})} if record.get('follow') else {}))
             try:
                 self._live_adapt(record)
             except Exception:
                 pass  # Automatic adaptation never fails or stops a recording.
+            self._log_state()
             if record.get('follow'):
                 reason = self._rollover_due(record)
                 if reason:
@@ -272,6 +317,7 @@ class TestRecording:
     async def _follow_sync(self):
         async with self.follow_lock:
             await self._follow_sync_locked()
+        self._log_state()
 
     async def _follow_sync_locked(self):
         """Make the running capture match the panel: one follow capture for the selected card session, or none."""
@@ -292,7 +338,42 @@ class TestRecording:
                                       judge=not self.follow_paused)
             record = None
         if want and not record and self.snapshot['state'] not in ('starting', 'stopping'):
+            if self._attach_backing_off():
+                return  # A cloud browser that refused the last attach: wait before asking again.
             await self._start_follow(target)
+
+    ATTACH_BACKOFF_MAX = 60
+
+    def _connect_identity(self):
+        """Modification time and size of the connect file: tells a rewritten file apart without reading the address."""
+        try:
+            stat = self.connect_file.stat()
+            return (stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            return None
+
+    def _attach_backing_off(self):
+        """Connect-file mode: True while the next attach is not due yet. A rewritten file is tried at once."""
+        if not self.connect_file:
+            return False
+        identity = self._connect_identity()
+        backoff = self.attach_backoff
+        if identity != backoff['identity']:
+            backoff.update(delay=0, nextAt=0, identity=identity)
+            return False
+        return self.loop.time() < backoff['nextAt']
+
+    def _attach_result(self, ok):
+        """After an attach in connect-file mode: reset on success, else wait 2, 4, 8 … ATTACH_BACKOFF_MAX seconds."""
+        if not self.connect_file:
+            return
+        backoff = self.attach_backoff
+        if ok:
+            backoff.update(delay=0, nextAt=0)
+            return
+        backoff['delay'] = min(backoff['delay'] * 2, self.ATTACH_BACKOFF_MAX) if backoff['delay'] else 2
+        backoff['nextAt'] = self.loop.time() + backoff['delay']
+        backoff['identity'] = self._connect_identity()
 
     async def _start_follow(self, target):
         try:
@@ -316,14 +397,19 @@ class TestRecording:
                                  'environment': target.get('environment'), **kept}
             self.adapt_run = {'captureId': capture['captureId'], 'environment': target.get('environment'),
                               'checked': 0, 'task': None, 'terminal': False, 'nextAt': 0,
-                              'delay': self.adapt_interval, 'startedAt': self.loop.time()}
+                              'delay': self.adapt_interval, 'startedAt': self.loop.time(),
+                              'follow': True, 'sessionId': target['sessionId']}
+            self._attach_result(True)
             self.follow_reason = None
             self.monitor = asyncio.create_task(self._monitor(browser.recording))
-        except Exception:
+        except Exception as error:
             if self.browser and self.browser.recording:
                 try: await self.browser.stop('start-failed', save=False)
                 except Exception: pass
-            self.follow_reason = 'The testing browser is not reachable yet. Watching starts when it is.'
+            # BrowserNotReady messages are fixed text (never the connect address); anything else gets a fixed one.
+            self._attach_result(False)
+            self.follow_reason = (str(error) if isinstance(error, BrowserNotReady)
+                                  else 'The testing browser is not reachable yet. Watching starts when it is.')
 
     def _uncovered(self, record):
         """Finished request bodies that no live check has seen yet."""
@@ -367,6 +453,7 @@ class TestRecording:
                 return
             await self._finish_follow(record, reason)
             await self._follow_sync_locked()
+        self._log_state()
 
     async def _finish_follow(self, record, reason, judge=True):
         """End a follow capture. It is saved only when it held card traffic; otherwise nothing is written."""
@@ -386,10 +473,16 @@ class TestRecording:
                 self._live_adapt(record)  # One last look at bodies that arrived after the previous check.
                 if run['task']: await asyncio.gather(run['task'], return_exceptions=True)
         keep = bool(run and (run['terminal'] or run.get('last') == 'waiting'))
+        result = None
         try:
             result = await self.browser.stop(reason, save=keep)
         except Exception:
             result = None
+        finally:
+            # Relaunch mode: the capture of the adapted checkout is on disk (or its save failed): now the launcher
+            # may restart the browser.
+            if run and run.get('announce'):
+                self._announce(run)
         if not keep and record.get('follow') and reason.startswith('limit'):
             # Discarded at a limit: the next capture of the same session starts with the frames seen so far.
             context = record['har']['log']['_capture'].get('testContext') or {}
@@ -400,6 +493,25 @@ class TestRecording:
                 self.snapshot['lastSaved'] = {'captureId': result['captureId'], 'path': result.get('path')}
         if keep and judge and run and not run['terminal'] and self.adapt:
             self._spawn(self._adapt_saved(run))  # Partial evidence: decide on the finished capture.
+
+    ANNOUNCE_DEADLINE = 30  # Seconds: the latest a relaunch-mode result is announced if the save never finishes.
+
+    def _announce(self, run, result=None):
+        """Call on_terminal once per run. A failing hook never affects the recording."""
+        result = result or run.get('announce')
+        if not result or run.get('announced') or not self.on_terminal:
+            return
+        run['announced'] = True
+        timer = run.get('announceTimer')
+        if timer and timer is not asyncio.current_task() and not timer.done():
+            timer.cancel()
+        try: self.on_terminal(result, run)
+        except Exception: pass
+
+    async def _announce_later(self, run):
+        """The bound for relaunch mode: announce even if stopping the capture hangs."""
+        await asyncio.sleep(self.ANNOUNCE_DEADLINE)
+        self._announce(run)
 
     # Results after which a recording is not offered to automatic adaptation again.
     ADAPT_TERMINAL = ('adapted', 'deployed-no-session', 'needs-function', 'needs-review', 'deploy-stopped',
@@ -473,7 +585,18 @@ class TestRecording:
         except Exception:
             result = {'status': 'failed', 'message': 'Automatic adaptation could not complete. The recording is unaffected; '
                       'use Adapt to this checkout after saving, or the assistant connected over MCP.'}
-        if result.get('status') in self.ADAPT_TERMINAL: run['terminal'] = True
+        if result.get('status') in self.ADAPT_TERMINAL:
+            first = not run['terminal']
+            run['terminal'] = True
+            if first and self.on_terminal:
+                if self.relaunch and run.get('follow'):
+                    # The launcher restarts the cloud browser as soon as it hears of the result: tell it only after
+                    # the capture is saved (_finish_follow), or at the latest ANNOUNCE_DEADLINE seconds from now.
+                    run['announce'] = result
+                    run['announceTimer'] = self._spawn(self._announce_later(run))
+                else:
+                    self._announce(run, result)
+        run['last'] = result.get('status')
         run['last'] = result.get('status')
         if log is not None:
             run['nextAt'] = self.loop.time() + run['delay']
@@ -490,6 +613,7 @@ class TestRecording:
                 pending = self.ADAPT_PENDING
                 if not (log is not None and result.get('status') in pending and previous.get('status') not in (None, 'checking', *pending)):
                     self.snapshot['adapt'] = result
+        self._log_state()
         return result
 
     def stop(self):

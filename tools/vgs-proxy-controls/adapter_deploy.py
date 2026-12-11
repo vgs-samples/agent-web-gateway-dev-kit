@@ -1006,7 +1006,7 @@ class AdapterWorkflow:
         stop = stop if stop is not None else StopSignal(self.cancelled)
         result = {'captureId': capture_id, 'status': 'failed', 'style': None, 'confidence': None, 'message': '',
                   'adapter': None, 'bindingsEnabled': False, 'session': None, 'unresolved': [],
-                  'merchantRequestsSent': 0, 'paymentRetried': False, 'sessionCounts': None}
+                  'merchantRequestsSent': 0, 'paymentRetried': False, 'sessionCounts': None, 'cardLikeHosts': []}
         live = log is not None  # A recording still in progress: never decide on partial evidence.
         if stop.is_set():
             return {**result, 'message': stop.message}
@@ -1019,6 +1019,14 @@ class AdapterWorkflow:
         style = profile.get('style')
         result.update(style=style, confidence=profile.get('confidence'))
         if style == 'no-card-traffic':
+            # Nothing is saved for such a recording; only the hosts go into the result, never a value or body text.
+            hosts = card_like_hosts(profile)
+            if hosts:
+                return {**result, 'status': 'no-card-traffic', 'cardLikeHosts': hosts,
+                        'message': f'A card-like number was sent to {", ".join(hosts)}, but it was not this session\'s '
+                                   f'stand-in. Type the stand-in card number and security code shown in the Control '
+                                   f'Panel for session {sid}, not a real card number, then try the payment again. '
+                                   f'Nothing was deployed.'}
             return {**result, 'status': 'no-card-traffic',
                     'message': 'No request carried the session\'s stand-ins yet, so nothing was deployed.'}
         self.save_profile(profiled)  # Card traffic: from here on the evidence is kept with the draft.
@@ -1302,7 +1310,20 @@ class AdapterWorkflow:
 # AdapterWorkflow.automatic returns these keys. status is one of AUTOMATIC_STATUSES; only 'waiting' is
 # non-terminal (a recording in progress whose evidence is incomplete: the next snapshot decides again).
 AUTOMATIC_RESULT = ('captureId', 'status', 'style', 'confidence', 'message', 'adapter', 'bindingsEnabled', 'session',
-                    'unresolved', 'merchantRequestsSent', 'paymentRetried', 'sessionCounts')
+                    'unresolved', 'merchantRequestsSent', 'paymentRetried', 'sessionCounts', 'cardLikeHosts')
+CARD_LIKE_HOSTS_MAX = 5
+
+
+def card_like_hosts(profile):
+    """The distinct hosts (sorted, at most 5) that received a card-like number other than the session's stand-ins,
+    from the profile's cardLikeWithoutStandin entries. A profile without the key (an older checkout_profile) gives []."""
+    entries = profile.get('cardLikeWithoutStandin') if isinstance(profile, dict) else None
+    if not isinstance(entries, list):
+        return []
+    hosts = {entry['host'].strip().lower() for entry in entries
+             if isinstance(entry, dict) and isinstance(entry.get('host'), str)
+             and re.fullmatch(r'[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?', entry['host'].strip())}
+    return sorted(hosts)[:CARD_LIKE_HOSTS_MAX]
 # 'failed' is only for problems before any gateway call (the recorder may try again on new evidence);
 # 'deploy-stopped' is any stop after a deployment began, and 'needs-review' leaves the decision to a person.
 AUTOMATIC_STATUSES = ('adapted', 'deployed-no-session', 'waiting', 'needs-function', 'needs-review', 'no-card-traffic',

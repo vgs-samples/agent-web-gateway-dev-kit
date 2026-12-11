@@ -778,4 +778,265 @@ class FollowCaptureBudgetTests(unittest.TestCase):
             asyncio.run(run(temp))
 
 
+# ---- Cloud browsers: the recorder attaches through a connect file (B1, B2) ----
+
+SECRET_ADDRESS = 'wss://connect.cloud.invalid/devtools/browser/fixture?apiKey=synthetic-connect-secret'
+
+
+class FakePlaywright:
+    """Stands in for playwright.async_api; records the addresses it was asked to connect to."""
+    def __init__(self, browser=None, error=None):
+        self.addresses, self.browser, self.error = [], browser, error
+        outer = self
+        class Chromium:
+            async def connect_over_cdp(self, address, timeout=None):
+                outer.addresses.append(address)
+                if outer.error: raise RuntimeError(f'WebSocket error: {address} refused')
+                return outer.browser
+        self.chromium = Chromium()
+    async def start(self): return self
+    async def stop(self): pass
+
+
+class ConnectFileTests(unittest.TestCase):
+    def setUp(self):
+        import sys, types
+        self.temp = tempfile.TemporaryDirectory()
+        self.file = Path(self.temp.name) / 'connect'
+        self.fake = FakePlaywright(browser=SimpleNamespace(contexts=[FakeContext([FakePage('https://shop.invalid/')])],
+                                                           is_connected=lambda: True))
+        module = types.ModuleType('playwright.async_api')
+        module.async_playwright = lambda: self.fake
+        self.saved_modules = {name: sys.modules.get(name) for name in ('playwright', 'playwright.async_api')}
+        sys.modules['playwright'] = types.ModuleType('playwright')
+        sys.modules['playwright.async_api'] = module
+    def tearDown(self):
+        import sys
+        for name, value in self.saved_modules.items():
+            if value is None: sys.modules.pop(name, None)
+            else: sys.modules[name] = value
+        self.temp.cleanup()
+
+    def test_reading_the_connect_file(self):
+        from mcp_capture import read_connect_file, BrowserNotReady
+        for content in (None, '', '   \n'):
+            if content is None: self.file.unlink(missing_ok=True)
+            else: self.file.write_text(content)
+            with self.assertRaises(BrowserNotReady): read_connect_file(self.file)
+        for bad in ('http://cloud.invalid/x', 'ws://cloud.invalid/devtools', 'wss://', 'file:///tmp/x'):
+            self.file.write_text(bad)
+            with self.assertRaises(BrowserNotReady) as error: read_connect_file(self.file)
+            self.assertNotIn(bad, str(error.exception))
+        self.file.write_text('ws://127.0.0.1:9333/devtools/browser/x\n')
+        self.assertEqual(read_connect_file(self.file), 'ws://127.0.0.1:9333/devtools/browser/x')
+        self.file.write_text(SECRET_ADDRESS)
+        self.assertEqual(read_connect_file(self.file), SECRET_ADDRESS)
+
+    def test_failed_attach_never_reports_the_address_and_a_rewritten_file_is_read_again(self):
+        from mcp_capture import BrowserCapture, BrowserNotReady
+        self.file.write_text(SECRET_ADDRESS)
+        self.fake.error = True
+        capture = BrowserCapture('http://127.0.0.1:9222', self.temp.name, connect_file=self.file)
+        with self.assertRaises(BrowserNotReady) as error: asyncio.run(capture.connect())
+        self.assertNotIn('synthetic-connect-secret', str(error.exception))
+        self.assertIsNone(error.exception.__cause__)
+        self.assertTrue(error.exception.__suppress_context__)
+        self.fake.error = False
+        restarted = SECRET_ADDRESS.replace('fixture', 'restarted')
+        self.file.write_text(restarted)
+        asyncio.run(capture.connect())
+        self.assertEqual(self.fake.addresses[-1], restarted, 'the file is read at every attach')
+
+    def test_the_address_never_reaches_status_or_a_saved_capture(self):
+        from mcp_capture import BrowserCapture
+        self.file.write_text(SECRET_ADDRESS)
+        async def run():
+            capture = BrowserCapture('http://127.0.0.1:9222', self.temp.name, connect_file=self.file)
+            await capture.connect()
+            await capture.start(follow=True, persist=False)
+            result = await capture.stop('finished', save=True)
+            return result, Path(result['path']).read_text()
+        result, saved = asyncio.run(run())
+        self.assertNotIn('synthetic-connect-secret', json.dumps(result) + saved)
+        rec = TestRecording(None, self.temp.name, adapt=lambda capture_id, log=None, environment=None: {'status': 'no-card-traffic'},
+                            auto_follow=True, connect_file=self.file, adapt_interval=0)
+        try:
+            rec.follow({'sessionId': 'RSFIRST', 'environment': 'sandbox', 'card': True})
+            end = time.time() + 5
+            while time.time() < end and rec.status()['state'] != 'recording': time.sleep(.05)
+            self.assertEqual(rec.status()['state'], 'recording')
+            self.assertNotIn('synthetic-connect-secret', json.dumps(rec.status()))
+            self.assertNotIn('setupRequired', rec.status())
+        finally: rec.close()
+
+    def test_a_missing_file_is_a_retryable_not_ready_state(self):
+        from mcp_capture import NOT_READY
+        rec = TestRecording(None, self.temp.name, adapt=lambda capture_id, log=None, environment=None: {'status': 'no-card-traffic'},
+                            auto_follow=True, connect_file=self.file)
+        try:
+            rec.follow({'sessionId': 'RSFIRST', 'environment': 'sandbox', 'card': True})
+            end = time.time() + 5
+            while time.time() < end and rec.status()['followMode']['reason'] != NOT_READY: time.sleep(.05)
+            self.assertEqual(rec.status()['followMode']['reason'], NOT_READY)
+            self.file.write_text(SECRET_ADDRESS)
+            rec.follow({'sessionId': 'RSFIRST', 'environment': 'sandbox', 'card': True})
+            while time.time() < end + 5 and rec.status()['state'] != 'recording': time.sleep(.05)
+            self.assertEqual(rec.status()['state'], 'recording', 'the next follow tick attaches once the file exists')
+        finally: rec.close()
+
+    def test_terminal_results_reach_the_relaunch_hook_once(self):
+        seen = []
+        rec = TestRecording('http://127.0.0.1:9222', self.temp.name, browser_factory=FollowCapture, adapt_interval=0,
+                            adapt=lambda capture_id, log=None, environment=None: {'status': 'adapted', 'session': {'id': 'RSNEW'}},
+                            auto_follow=True, relaunch=True, on_terminal=lambda result, run: seen.append((result['status'], run['sessionId'], run['follow'])))
+        try:
+            self.assertTrue(rec.status()['adaptRelaunch'])
+            rec.follow({'sessionId': 'RSFIRST', 'environment': 'sandbox', 'card': True})
+            end = time.time() + 5
+            while time.time() < end and rec.status()['state'] != 'recording': time.sleep(.05)
+            rec.browser.recording['har']['log']['entries'].append(
+                {'request': {'method': 'POST', 'postData': {'text': '{}'}}, '_state': 'finished'})
+            while time.time() < end + 5 and not seen: time.sleep(.05)
+            time.sleep(.5)
+            self.assertEqual(seen, [('adapted', 'RSFIRST', True)])
+        finally: rec.close()
+
+
+class SlowStopCapture(FollowCapture):
+    """A follow capture whose stop takes a while, fails, or hangs; records when the save finished."""
+    stop_delay, stop_error, events = 0, False, None
+
+    async def stop(self, reason, save=True):
+        if self.stop_delay: await asyncio.sleep(self.stop_delay)
+        if self.stop_error: raise OSError('disk full')
+        result = await super().stop(reason, save)
+        self.events.append(('saved', save))
+        return result
+
+
+class RelaunchAnnouncementTests(unittest.TestCase):
+    """E1: in relaunch mode the launcher hears of an adapted result only after its capture is saved, bounded."""
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.events = []
+        SlowStopCapture.events, SlowStopCapture.stop_delay, SlowStopCapture.stop_error = self.events, 0, False
+        self.rec = TestRecording('http://127.0.0.1:9222', self.temp.name, browser_factory=SlowStopCapture, adapt_interval=0,
+                                 adapt=lambda capture_id, log=None, environment=None: {'status': 'adapted', 'session': {'id': 'RSNEW'}},
+                                 auto_follow=True, relaunch=True,
+                                 on_terminal=lambda result, run: self.events.append(('announced', run['captureId'])))
+    def tearDown(self):
+        SlowStopCapture.stop_delay, SlowStopCapture.stop_error = 0, False  # So shutdown's own stop is quick.
+        self.rec.close()
+        self.temp.cleanup()
+    def adapt_once(self):
+        self.rec.follow({'sessionId': 'RSFIRST', 'environment': 'sandbox', 'card': True})
+        end = time.time() + 5
+        while time.time() < end and self.rec.status()['state'] != 'recording': time.sleep(.05)
+        self.rec.browser.recording['har']['log']['entries'].append(
+            {'request': {'method': 'POST', 'postData': {'text': '{}'}}, '_state': 'finished'})
+    def wait_for(self, kind, seconds=8):
+        end = time.time() + seconds
+        while time.time() < end and not any(e[0] == kind for e in self.events): time.sleep(.05)
+        return any(e[0] == kind for e in self.events)
+
+    def test_announced_only_after_the_save_completes_and_once(self):
+        SlowStopCapture.stop_delay = 1
+        self.adapt_once()
+        self.assertTrue(self.wait_for('announced'))
+        time.sleep(1)
+        kinds = [e[0] for e in self.events]
+        self.assertEqual(kinds[:2], ['saved', 'announced'])
+        self.assertEqual(kinds.count('announced'), 1)
+        self.assertEqual(self.events[0], ('saved', True))
+
+    def test_still_announced_when_the_save_raises(self):
+        SlowStopCapture.stop_error = True
+        self.adapt_once()
+        self.assertTrue(self.wait_for('announced'))
+        self.assertFalse(any(e[0] == 'saved' for e in self.events))
+
+    def test_bounded_when_the_stop_hangs(self):
+        self.rec.ANNOUNCE_DEADLINE = 0.5
+        SlowStopCapture.stop_delay = 30
+        self.adapt_once()
+        started = time.time()
+        self.assertTrue(self.wait_for('announced', seconds=6))
+        self.assertLess(time.time() - started, 6)
+        self.assertFalse(any(e[0] == 'saved' for e in self.events), 'announced before the hung save finished')
+        self.assertEqual([e[0] for e in self.events].count('announced'), 1)
+
+
+class RecorderLogTests(unittest.TestCase):
+    """F2: one helper-log line per change of state, reason or automatic result; counts only."""
+    def test_lines_on_change_only_with_counts_and_no_content(self):
+        lines = []
+        results = [{'status': 'no-card-traffic', 'message': "No request carried the session's stand-ins yet."},
+                   {'status': 'no-card-traffic', 'message': "No request carried the session's stand-ins yet."}]
+        with tempfile.TemporaryDirectory() as temp:
+            rec = TestRecording('http://127.0.0.1:9222', temp, browser_factory=FollowCapture, adapt_interval=0,
+                                adapt=lambda capture_id, log=None, environment=None: results.pop(0) if results else {'status': 'no-card-traffic'},
+                                auto_follow=True, log=lines.append)
+            try:
+                rec.follow({'sessionId': 'RSFIRST', 'environment': 'sandbox', 'card': False})
+                end = time.time() + 5
+                while time.time() < end and not lines: time.sleep(.05)
+                self.assertIn('no card stand-in', lines[-1])
+                rec.follow({'sessionId': 'RSFIRST', 'environment': 'sandbox', 'card': True})
+                while time.time() < end + 5 and rec.status()['state'] != 'recording': time.sleep(.05)
+                rec.browser.recording['har']['log']['entries'].append(
+                    {'request': {'method': 'POST', 'url': 'https://pay.invalid/v1/tokens',
+                                 'postData': {'text': '{"pan":"4111111111111111"}'}}, '_state': 'finished'})
+                while time.time() < end + 10 and not any('result=no-card-traffic' in l for l in lines): time.sleep(.05)
+                rec.browser.recording['har']['log']['entries'].append(
+                    {'request': {'method': 'POST', 'url': 'https://pay.invalid/v1/tokens', 'postData': {'text': '{}'}}, '_state': 'finished'})
+                time.sleep(2.5)  # More ticks and a second identical result: no new line.
+                with_result = [l for l in lines if 'result=no-card-traffic' in l]
+                self.assertEqual(len(with_result), 1, lines)
+                line = with_result[0]
+                for part in ('recorder state=recording', 'paused=no', 'capture=CAP', 'entries=1', 'bodies=1', 'hosts=1',
+                             'pages=0', 'message="No request carried'):
+                    self.assertIn(part, line)
+                self.assertNotIn('4111111111111111', '\n'.join(lines))
+                self.assertEqual(len(lines), len(set(lines)), 'no repeated line')
+            finally: rec.close()
+
+
+class AttachBackoffTests(unittest.TestCase):
+    """E2: cloud-browser attach retries back off 2, 4, 8 … 60 s; reset on success and on a rewritten connect file."""
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.file = Path(self.temp.name) / 'connect'
+        self.file.write_text(SECRET_ADDRESS)
+        self.rec = TestRecording(None, self.temp.name, connect_file=self.file,
+                                 adapt=lambda capture_id, log=None, environment=None: {'status': 'no-card-traffic'}, auto_follow=True)
+    def tearDown(self):
+        self.rec.close()
+        self.temp.cleanup()
+
+    def test_backoff_sequence_and_resets(self):
+        rec = self.rec
+        self.assertFalse(rec._attach_backing_off(), 'the first attach is not delayed')
+        delays = []
+        for _ in range(7):
+            rec._attach_result(False)
+            delays.append(rec.attach_backoff['delay'])
+            self.assertTrue(rec._attach_backing_off())
+        self.assertEqual(delays, [2, 4, 8, 16, 32, 60, 60])
+        self.assertNotIn('synthetic-connect-secret', json.dumps(rec.attach_backoff), 'only time and size are kept')
+        # The launcher rewrote the file (a restarted browser): try at once.
+        self.file.write_text(SECRET_ADDRESS.replace('fixture', 'restarted-browser'))
+        self.assertFalse(rec._attach_backing_off())
+        self.assertEqual(rec.attach_backoff['delay'], 0)
+        rec._attach_result(False)
+        self.assertEqual(rec.attach_backoff['delay'], 2)
+        rec._attach_result(True)
+        self.assertFalse(rec._attach_backing_off(), 'reset on success')
+        self.assertEqual(rec.attach_backoff['delay'], 0)
+        local = TestRecording('http://127.0.0.1:9222', self.temp.name, browser_factory=FollowCapture)
+        try:
+            local._attach_result(False)
+            self.assertFalse(local._attach_backing_off(), 'no backoff for a local browser')
+        finally: local.close()
+
+
 if __name__ == '__main__': unittest.main()

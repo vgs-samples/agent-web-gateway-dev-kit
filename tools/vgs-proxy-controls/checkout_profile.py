@@ -16,7 +16,7 @@ import binascii
 import json
 import math
 import re
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 VERSION = 1
 MAX_BODY_CHARS = 2000000
@@ -298,6 +298,71 @@ def _card_fields(request, needles):
     return fields
 
 
+CARD_LIKE = re.compile(r'(?<![A-Za-z0-9_.])(?:\d[ -]?){12,18}\d(?![A-Za-z0-9_.])')
+CARD_FIELD = re.compile(r'card|cc|pan|acct|account|number', re.I)
+MAX_CARD_LIKE = 5
+
+
+def _luhn(digits):
+    total = 0
+    for i, ch in enumerate(reversed(digits)):
+        n = int(ch)
+        if i % 2:
+            n *= 2
+            if n > 9: n -= 9
+        total += n
+    return total % 10 == 0
+
+
+def _card_like(value, standin_digits):
+    """True when the string holds a card-shaped number that is not a stand-in: 13-19 digits, optionally grouped by
+    spaces or hyphens, Luhn-valid, starting like a card network (2-6). Timestamps (start 1), order numbers and
+    phone numbers mostly fail these. The number itself is never returned."""
+    if not isinstance(value, str) or _token_shaped(value.strip()):
+        return False
+    for match in CARD_LIKE.finditer(value[:MAX_BODY_CHARS]):
+        digits = re.sub(r'\D', '', match.group())
+        if 13 <= len(digits) <= 19 and digits[0] in '23456' and digits not in standin_digits and _luhn(digits):
+            return True
+    return False
+
+
+def _card_like_fields(request, standin_digits):
+    """(found, a field name looks card-related) for a request's query, path segments, form or JSON values, or text body."""
+    found, named = False, False
+
+    def visit(name, value, depth=0):
+        nonlocal found, named
+        if depth > MAX_DEPTH: return
+        if isinstance(value, dict):
+            for k, v in value.items(): visit(str(k), v, depth + 1)
+        elif isinstance(value, list):
+            for v in value: visit(name, v, depth + 1)
+        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            visit(name, str(value), depth + 1)
+        elif isinstance(value, str) and _card_like(value, standin_digits):
+            found = True
+            named = named or bool(CARD_FIELD.search(name or ''))
+
+    query = request.get('queryString')
+    if not isinstance(query, list):
+        query = [{'name': k, 'value': v} for k, v in parse_qsl(urlsplit(request.get('url', '')).query, keep_blank_values=True)]
+    for q in query:
+        if isinstance(q, dict): visit(str(q.get('name', '')), str(q.get('value', '')))
+    # Decoded URL path segments too: a card number in a path is still a card that is not the stand-in.
+    for segment in urlsplit(request.get('url', '')).path.split('/'):
+        if segment: visit('', unquote(segment))
+    post = request.get('postData') or {}
+    text = _decoded(post)
+    if text:
+        kind, parsed = _body_fields(text, str(post.get('mimeType') or _header(request.get('headers'), 'content-type')).lower())
+        if kind == 'json': visit('', parsed)
+        elif kind == 'form':
+            for name, value in parsed: visit(name, value)
+        else: visit('', text)
+    return found, named
+
+
 def _token_shaped(s):
     """API keys, client tokens, JWT/JWS and captcha responses: long and random, but not an encrypted card."""
     if re.match(r'(?:pk|sk|rk)_(?:test|live)_', s) or re.match(r'(?:tok|pm|src|seti|pi|card|cus|sess|cs)_[A-Za-z0-9]', s):
@@ -502,6 +567,8 @@ def build_profile(log, standins):
 
     # Requests carrying stand-ins, encrypted fields, and key material.
     card_requests, ciphertext, keys = [], [], []
+    card_like = []  # (rank, entry index, row): card-shaped numbers that are not this session's stand-ins.
+    standin_digits = {re.sub(r'\D', '', value) for role, value in needles if role == 'card_number'}
     unavailable = 0
     for index, entry in enumerate(entries):
         request = entry.get('request') if isinstance(entry.get('request'), dict) else {}
@@ -513,6 +580,16 @@ def build_profile(log, standins):
                 and not (request.get('postData') or {}).get('params') and (request.get('bodySize') or 0) != 0:
             unavailable += 1
         fields = _card_fields(request, needles) if needles else []
+        if not fields and not known_tracker(host):
+            # A card typed that is not the session's stand-in (diagnosis only; never changes the style).
+            found, named = _card_like_fields(request, standin_digits)
+            if found:
+                relation = card_relation(entry)
+                rank = (0 if named else 1) + (0 if relation in ('self', 'same-origin', 'ancestor') else 2)
+                # Id-like segments are starred; any card-shaped run left in the path (e.g. %20-grouped) is masked too.
+                path = re.sub(r'(?:\d(?:%20|[ -])?){12,18}\d', '*', _path_pattern(url.path))
+                card_like.append((rank, index, {'entry': index, 'host': host, 'method': method,
+                                                'path': path, 'frameCardRelation': relation}))
         if fields and len(card_requests) < MAX_ITEMS:
             post = request.get('postData') or {}
             content_type = str(post.get('mimeType') or _header(request.get('headers'), 'content-type'))
@@ -629,5 +706,8 @@ def build_profile(log, standins):
         + [urlsplit(f['origin'] or '').hostname for f in frames]
     profile = {'version': VERSION, 'page': {'host': page_host}, 'frames': frames, 'cardRequests': card_requests,
                'encryption': encryption, 'style': style, 'confidence': confidence, 'evidence': evidence,
-               'provider': _provider(hosts), 'limits': limits}
+               'provider': _provider(hosts), 'limits': limits,
+               # Requests carrying a card-shaped number that is not a stand-in: card-named fields and card frames
+               # first, then capture order. No value and no surrounding text.
+               'cardLikeWithoutStandin': [row for _, _, row in sorted(card_like, key=lambda item: item[:2])][:MAX_CARD_LIKE]}
     return _scrub(profile, needles)

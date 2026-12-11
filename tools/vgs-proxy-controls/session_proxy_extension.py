@@ -49,6 +49,10 @@ def write_extension(directory: Path, pac_url: str, credentials: dict,
         "icons": {str(n): f"assets/icon-{n}.png" for n in (16, 32, 48)},
         "background": {"service_worker": "background.js"},
         "action": {"default_title": "Open Agent Web Gateway Control Panel"},
+        # Fills the selected session's stand-in card into card fields, in every frame of web pages (cross-origin card
+        # frames included). Declared here, so no "scripting" permission is needed; host access is the existing <all_urls>.
+        "content_scripts": [{"matches": ["http://*/*", "https://*/*"], "js": ["fill-card.js"], "all_frames": True,
+                             "run_at": "document_idle"}],
     }
     files = {"manifest.json": json.dumps(manifest, indent=2) + "\n"}
     files['session-info.js'] = 'globalThis.SESSION_INFO = Object.freeze(' + json.dumps(session_info) + ');\n'
@@ -59,7 +63,7 @@ def write_extension(directory: Path, pac_url: str, credentials: dict,
                               + 'const CATALOG = ' + json.dumps(catalog) + ';\n'
                               + ('const MANAGED_ROUTE = true;\n' if managed_route else '')
                               + (source / 'background.js').read_text())
-    for name in ("popup.html", "popup.css", "popup.js", "create-session.js", "collect-card.js", "recording.js", "gateway.js", "certificate.js"):
+    for name in ("popup.html", "popup.css", "popup.js", "create-session.js", "collect-card.js", "recording.js", "gateway.js", "certificate.js", "fill-card.js"):
         files[name] = (source / name).read_text()
     vendor = directory / "vendor"
     vendor.mkdir(exist_ok=True, mode=0o700)
