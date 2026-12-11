@@ -226,9 +226,41 @@ class CaptureStore:
         return sorted(rows, key=lambda row: row.get('startedAt', ''), reverse=True)
 
 
+class BrowserNotReady(ValueError):
+    """The cloud browser's connect address is not available yet; retry later. Never carries the address."""
+
+
+NOT_READY = 'The cloud browser is not ready yet. Recording starts when it is.'
+LOOPBACK_HOSTS = ('127.0.0.1', 'localhost', '::1')
+
+
+def read_connect_file(path):
+    """The cloud browser's DevTools websocket address from a private one-line file, read at every attach.
+
+    Only wss://, or ws:// to this machine (tests). The address controls the browser: it is returned to the
+    caller for connect_over_cdp only, and no error raised here contains it."""
+    try:
+        address = Path(path).read_text().strip()
+    except OSError:
+        raise BrowserNotReady(NOT_READY) from None
+    if not address or '\n' in address:
+        raise BrowserNotReady(NOT_READY)
+    try:
+        parsed = urlsplit(address)
+        host = parsed.hostname
+    except ValueError:
+        raise BrowserNotReady(NOT_READY) from None
+    if not host or not (parsed.scheme == 'wss' or (parsed.scheme == 'ws' and host in LOOPBACK_HOSTS)):
+        raise BrowserNotReady('The cloud browser connect address is not a secure websocket address.')
+    return address
+
+
 class BrowserCapture:
-    def __init__(self, endpoint, directory, *, url_filter=None):
-        self.endpoint, self.store = loopback_url(endpoint), CaptureStore(directory)
+    def __init__(self, endpoint, directory, *, url_filter=None, connect_file=None):
+        # connect_file: a cloud browser (Kernel, Browserbase) instead of a local DevTools port.
+        self.connect_file = Path(connect_file) if connect_file else None
+        self.endpoint = None if self.connect_file else loopback_url(endpoint)
+        self.store = CaptureStore(directory)
         self.url_filter = url_filter
         self.playwright = self.browser = self.selected = self.recording = None
         self.pages = {}
@@ -241,6 +273,10 @@ class BrowserCapture:
             # A capture kept in memory (follow mode) is not written here: only its owner decides to save it.
             await self.stop('browser-disconnected', save=self.recording['persist'])
         if self.playwright: await self.playwright.stop()
+        self.playwright = self.browser = None
+        if self.connect_file:
+            await self.connect_remote()
+            return
         from playwright.async_api import async_playwright
         self.playwright = await async_playwright().start()
         # CDP is local; a dedicated profile is required. No proxy mode is changed.
@@ -256,6 +292,26 @@ class BrowserCapture:
                 raise ValueError('The browser returned an unexpected debugging endpoint.')
             return address
         self.browser = await self.playwright.chromium.connect_over_cdp(await asyncio.to_thread(debugging_socket), timeout=10000)
+        self.pages = {}
+        self.selected = None
+
+    async def connect_remote(self):
+        """Attach to the cloud browser named in the connect file (re-read every time: a restarted browser has a new
+        address). Disconnecting later only drops this client; the browser itself is never closed from here."""
+        address = read_connect_file(self.connect_file)
+        from playwright.async_api import async_playwright
+        try:
+            self.playwright = await async_playwright().start()
+            self.browser = await self.playwright.chromium.connect_over_cdp(address, timeout=20000)
+        except Exception:
+            # Playwright's error text can contain the address: report none of it.
+            if self.playwright:
+                try: await self.playwright.stop()
+                except Exception: pass
+            self.playwright = self.browser = None
+            raise BrowserNotReady(NOT_READY) from None
+        finally:
+            del address
         self.pages = {}
         self.selected = None
 

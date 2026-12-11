@@ -20,6 +20,25 @@ from session_catalog import Catalog, CatalogServer, alive, session_config
 from session_proxy_extension import write_extension
 
 
+def catalog_server_options(args, connect_file, accepted):
+    """The CatalogServer keywords for the switches that were given. A switch this CatalogServer does not accept
+    stops the helper instead of being ignored."""
+    # --auto-adapt implies the panel's deploy permission. Both are the developer's opt-in (./awg adapt).
+    options = {'adapter_deploy': args.adapter_deploy or args.auto_adapt, 'auto_adapt': args.auto_adapt,
+               'auto_record_url': args.auto_record_url, 'auto_follow': args.auto_follow,
+               'recording_connect_file': str(connect_file) if connect_file else None,
+               'adapt_relaunch': args.adapt_relaunch}
+    requested = {name: value for name, value in options.items() if value}
+    flags = {name: '--' + name.replace('_', '-') for name in requested}
+    if args.no_card_autofill:  # The panel fills the stand-in card by default; its own toggle still applies.
+        requested['card_autofill'] = False
+        flags['card_autofill'] = '--no-card-autofill'
+    missing = [flags[name] for name in requested if name not in accepted]
+    if missing:
+        raise ValueError('This helper does not support ' + ', '.join(missing) + ' yet. Update the kit.')
+    return requested
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--environment', choices=list(ENVIRONMENTS), default='sandbox')
@@ -43,10 +62,16 @@ def main():
     parser.add_argument('--mcp-write', action='store_true', help='Allow explicit MCP gateway writes using this account')
     parser.add_argument('--adapter-deploy', action='store_true', help='Allow the Control Panel to deploy drafted adapters in Sandbox')
     parser.add_argument('--auto-adapt', action='store_true', help='Profile recordings and deploy a drafted adapter to Sandbox automatically')
+    parser.add_argument('--recording-connect-file', type=Path,
+                        help='Private file holding the cloud browser\'s DevTools address, read at each recorder attach (Kernel, Browserbase)')
+    parser.add_argument('--adapt-relaunch', action='store_true',
+                        help='With --auto-adapt: the launcher restarts the cloud browser on an adapted session')
     parser.add_argument('--auto-follow', action='store_true',
                         help='With --auto-adapt: watch every tab, popup and navigation of the kit browser and adapt each checkout seen')
     parser.add_argument('--auto-record-url', help='With --auto-adapt: the test address whose tab the panel records without a click')
     parser.add_argument('--kit-wrapper', type=Path, help="The kit's awg script, used to create a fresh session after automatic adaptation")
+    parser.add_argument('--no-card-autofill', action='store_true',
+                        help='The Control Panel does not fill the session\'s stand-in card into checkout forms by default (its toggle still can)')
     parser.add_argument('--check', action='store_true', help='Validate local inputs without starting a server or contacting VGS')
     args = parser.parse_args()
     os.umask(0o077)
@@ -74,6 +99,19 @@ def main():
                 raise ValueError('--auto-record-url needs --auto-adapt and an HTTP(S) address without credentials')
         if args.auto_follow and not args.auto_adapt:
             raise ValueError('--auto-follow requires --auto-adapt')
+        if args.adapt_relaunch and not args.auto_adapt:
+            raise ValueError('--adapt-relaunch requires --auto-adapt')
+        connect_file = None
+        if args.recording_connect_file is not None:
+            # The file may not exist yet (the launcher writes it once the cloud browser is created); its content
+            # controls the browser, so it is never read or printed here.
+            if args.recording_browser_url:
+                raise ValueError('--recording-connect-file and --recording-browser-url cannot be combined')
+            connect_file = args.recording_connect_file.expanduser()
+            if not connect_file.is_absolute() or connect_file.is_symlink() or (connect_file.exists() and not connect_file.is_file()):
+                raise ValueError('--recording-connect-file must be an absolute path to a private file')
+            if not connect_file.parent.is_dir():
+                raise ValueError('--recording-connect-file must be in an existing private folder')
         kit_wrapper = None
         if args.kit_wrapper is not None:
             if not args.kit_wrapper.is_absolute() or args.kit_wrapper.is_symlink() or not args.kit_wrapper.is_file():
@@ -93,18 +131,10 @@ def main():
             raise ValueError('Choose an empty output directory')
         catalog = Catalog(session_path, client=client, sessions_directory=args.sessions_dir or session_path.parent, egress_file=args.egress_profile,
                           tokenizer_socket=args.tokenizer_socket, capture_profile=args.capture_profile, slot_file=args.slot_file)
-        # --auto-adapt implies the panel's deploy permission. Both are the developer's opt-in (./awg adapt).
-        adapt_options = {'adapter_deploy': args.adapter_deploy or args.auto_adapt, 'auto_adapt': args.auto_adapt,
-                         'auto_record_url': args.auto_record_url, 'auto_follow': args.auto_follow}
-        accepted = inspect.signature(CatalogServer).parameters
-        missing = [name for name, value in adapt_options.items() if value and name not in accepted]
-        if missing:
-            raise ValueError('This helper does not support ' + ', '.join('--' + name.replace('_', '-') for name in missing)
-                             + ' yet. Update the kit.')
         server = CatalogServer(session_path, catalog=catalog, profiles=profiles,
                                recording_browser_url=args.recording_browser_url, captures_directory=args.captures_directory,
                                repair_policy=args.repair_policy,
-                               **{name: value for name, value in adapt_options.items() if name in accepted and value})
+                               **catalog_server_options(args, connect_file, inspect.signature(CatalogServer).parameters))
         if kit_wrapper:
             # Every workflow the panel builds, now or later, creates fresh sessions through ./awg session --adapter.
             for workflow in [getattr(server, 'adapt', None), *getattr(server, 'adapt_workflows', {}).values()]:
@@ -140,7 +170,11 @@ def main():
             server.mcp_status = {'enabled': True, 'environment': args.environment,
                 'writesEnabled': args.mcp_write, 'adapterDeployEnabled': bool(args.mcp_write or args.adapter_deploy or args.auto_adapt),
                 'autoAdaptEnabled': bool(args.mcp_write or args.auto_adapt), 'autoFollowEnabled': bool(args.auto_follow),
+                'adaptRelaunchEnabled': bool(args.adapt_relaunch),
                 'clientConfig': client_config}
+        # The panel's autofill toggle starts from this default.
+        server.mcp_status = {**(getattr(server, 'mcp_status', None) or {'enabled': False}),
+                             'cardAutofillDefault': not args.no_card_autofill}
         write_extension(output, config['pacUrl'], config['credentials'], config['proxies']['session'],
                         config['proxies']['egress'], session_id=config['sessionId'],
                         expires_at=config['expiresAt'], catalog=server.config, managed_route=args.managed_route)

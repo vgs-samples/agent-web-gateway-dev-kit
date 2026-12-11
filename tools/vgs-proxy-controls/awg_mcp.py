@@ -266,7 +266,9 @@ def create_server(path):
         message says which session to create), needs-review (the evidence is not one card frame sending to one host,
         or confidence is low: nothing deployed; review the draft and use adapter_deploy), deploy-stopped (a deployment
         began and stopped, e.g. a blocking destination or failed dry run; not retried), needs-function (the frame encrypts the
-        card in the browser: nothing deployed; finish it with adapter_draft and adapter_deploy), no-card-traffic,
+        card in the browser: nothing deployed; finish it with adapter_draft and adapter_deploy), no-card-traffic
+        (cardLikeHosts lists hosts that received a card-like number that was not this session's stand-in: ask the
+        developer to type the panel's stand-ins instead),
         unchanged (already adapted for this evidence), unconfirmed or failed. Never submits or retries a payment and
         never touches the browser: reload the checkout through the returned session and enter the card again.
         """

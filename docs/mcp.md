@@ -307,7 +307,9 @@ the card number has been sent but the security code not yet; the next request or
 the finished recording decides. Results are `adapted` (select the new session in the
 panel if it is listed as available), `deployed-no-session` (the adapter is live; the
 message names the adapter and hosts to create the session with, and a repeat retries
-only the session), `waiting`, `needs-function`, `needs-review`, `no-card-traffic`,
+only the session), `waiting`, `needs-function`, `needs-review`, `no-card-traffic`
+(with `cardLikeHosts` naming the hosts that received a card-like number other than
+the session's stand-ins, never the number),
 `unchanged`, `deploy-stopped` (a deployment began and stopped; it is not retried),
 `unconfirmed` or `failed` (stopped before any gateway call). A deployed adapter is not
 yet gateway verification or merchant acceptance.

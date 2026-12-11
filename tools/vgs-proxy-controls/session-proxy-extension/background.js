@@ -15,6 +15,9 @@ let checkedAt = null;
 let catalogError = null;
 let account = null;
 let recording = null;
+// Stand-in card fill (fill-card.js): the toggle (stored; default CATALOG.cardAutofill) and the last result line.
+let cardAutofill = CATALOG?.cardAutofill === true;
+let fillResult = null, fillNowUntil = 0, fillNowTab = null, fillCache = null;
 let manualEgress = null;
 const egressProxy = () => manualEgress?.proxy || current.proxies.egress;
 const publicEgress = () => ({source: manualEgress ? "custom" : "session", proxy: egressProxy(), hasCredentials: !!manualEgress?.credentials});
@@ -59,7 +62,7 @@ function describe(config) {
         else if (value.mode === "direct") mode = "direct";
     }
     if (managedRoute) mode = "session";
-    return {mode, managedRoute, canControl: owned || config.levelOfControl === "controllable_by_this_extension", availableModes: modes(), session: publicSession(), sessions: sessionList, checkedAt, catalogError, catalogAvailable: !!CATALOG, environment, account, recording, egress: publicEgress()};
+    return {mode, managedRoute, canControl: owned || config.levelOfControl === "controllable_by_this_extension", availableModes: modes(), session: publicSession(), sessions: sessionList, checkedAt, catalogError, catalogAvailable: !!CATALOG, environment, account, recording, egress: publicEgress(), cardAutofill, fillResult};
 }
 
 function showBadge(state) {
@@ -241,6 +244,9 @@ async function selectSession(id) {
     } finally {
         switching = false;
     }
+    // A new session has new stand-ins: card fields this extension filled get them, without a reload.
+    fillCache = null;
+    if (cardAutofill) broadcast({type: "awgRefill"}).catch(() => {});
     return getState();
 }
 
@@ -286,7 +292,8 @@ async function configureEgress(settings) {
 
 globalThis.pacReady = (async () => {
     await chrome.storage.local.setAccessLevel({accessLevel: "TRUSTED_CONTEXTS"});
-    const saved = await chrome.storage.local.get(["selectedSession", "switchInProgress", "selectedMode", "selectedEnvironment", "manualEgress"]);
+    const saved = await chrome.storage.local.get(["selectedSession", "switchInProgress", "selectedMode", "selectedEnvironment", "manualEgress", "cardAutofill"]);
+    if (typeof saved.cardAutofill === "boolean") cardAutofill = saved.cardAutofill;  // The toggle wins over the default.
     if (saved.selectedSession) current = {...saved.selectedSession, environment: sessionEnvironment(saved.selectedSession)};
     manualEgress = saved.manualEgress || null;
     environment = environments.includes(saved.selectedEnvironment) ? saved.selectedEnvironment : current.environment;
@@ -355,13 +362,15 @@ async function followRecording() {
             const handled = Array.isArray(stored) ? stored.filter(v => typeof v === "string") : [];
             if (handled.includes(key)) {
                 adaptSelection = {key, captureId: resultCapture, sessionId: sid,
-                    status: current.sessionId === sid ? "selected" : "handled"};
+                    status: CATALOG?.adaptRelaunch ? "relaunch" : current.sessionId === sid ? "selected" : "handled"};
             } else {
                 await store.set({adaptSelected: [...handled, key].slice(-20)});
                 // While watching is paused nothing is selected for the developer, now or after resuming: a result
                 // that completed anyway is shown with the manual "select session" hint.
+                // Cloud browser (CATALOG.adaptRelaunch): never select here. The launcher restarts the browser on the
+                // fresh session; switching first would race that restart.
                 adaptSelection = {key, captureId: resultCapture, sessionId: sid,
-                    status: recording?.followMode?.paused ? "handled" : "selecting"};
+                    status: CATALOG?.adaptRelaunch ? "relaunch" : recording?.followMode?.paused ? "handled" : "selecting"};
             }
         }
         if (adaptSelection.status === "selecting") {
@@ -412,11 +421,106 @@ if (CATALOG?.autoAdapt) {
 }
 globalThis.awgAutoTick = autoTick;
 
+// ---- Stand-in card fill ----
+// The only values ever handed to fill-card.js are the selected session's stand-ins, read from the helper's
+// session-details route (the saved creation response's `tokens`). There is no other card source here.
+const FILL_CACHE_MS = 15000, FILL_FAILURE_MS = 30000;  // A revoked session stops being filled soon; a dead helper is not hammered.
+async function sessionStandins() {
+    const key = current.environment + ":" + current.sessionId;
+    if (fillCache?.key === key && Date.now() - fillCache.at < (fillCache.failed ? FILL_FAILURE_MS : FILL_CACHE_MS)) {
+        if (fillCache.failed) throw new Error("The helper did not answer.");
+        return fillCache.values;
+    }
+    let details;
+    try {
+        details = await companion("/sessions/" + current.sessionId + "/details", undefined, current.environment);
+    } catch (error) {
+        fillCache = {key, at: Date.now(), values: null, failed: true};
+        throw error;
+    }
+    const tokens = Array.isArray(details?.tokens) ? details.tokens : [];
+    const number = tokens.find(t => t?.format === "card_number" && /^\d{13,19}$/.test(t.value || ""))?.value;
+    const cvc = tokens.find(t => t?.format === "card_cvc" && /^\d{3,4}$/.test(t.value || ""))?.value;
+    const state = details?.settings?.state;
+    const values = details?.sessionId === current.sessionId && (state === undefined || state === "active") && number
+        ? {number, ...(cvc ? {cvc} : {})} : null;
+    fillCache = {key, at: Date.now(), values};
+    return values;
+}
+// Whether a person has interacted with each tab's top-level page (reported by fill-card.js in the top frame).
+const tabActivation = new Map();
+async function cardValues(reason, sender) {
+    const now = reason === "now";
+    if (now ? Date.now() > fillNowUntil || sender.tab.id !== fillNowTab : !cardAutofill)
+        return {ok: false, reason: now ? "expired" : "off"};
+    if (!CATALOG) return {ok: false, reason: "no-helper"};
+    if (!current?.sessionId || !(Date.parse(current.expiresAt) > Date.now())) return {ok: false, reason: "no-session"};
+    if (!now) {
+        // Automatic fill only where the stand-in can work (the route goes through the session) and only on a page a
+        // person has used. The explicit button works in any mode.
+        const mode = (await getState()).mode;
+        if (!managedRoute && !["pac", "session"].includes(mode)) return {ok: false, reason: "not-routed"};
+        if (tabActivation.get(sender.tab.id) !== true) return {ok: false, reason: "inactive"};
+    }
+    let values;
+    try { values = await sessionStandins(); } catch (_) { return {ok: false, reason: "unavailable"}; }
+    return values ? {ok: true, ...values} : {ok: false, reason: "no-card"};
+}
+const REFUSED = {off: "Automatic fill is off.", "no-session": "No active card session is selected.",
+    "no-card": "The selected session has no card stand-in, or it has ended.", "no-helper": "The local helper is not connected.",
+    "not-routed": "The browser is not routed through the session.", inactive: "Click the checkout page first, then the card is filled.",
+    expired: "Choose Fill card again.", unavailable: "Could not read the session’s stand-ins."};
+function fillLine(results, tabHost) {
+    const seen = (results || []).filter(r => r && r.found);
+    if (!seen.length) return tabHost ? `No card field found on ${tabHost}.` : "No card field found.";
+    const host = r => typeof r.host === "string" ? r.host.slice(0, 253) : "this page";
+    const done = seen.find(r => Array.isArray(r.filled) && r.filled.length);
+    if (done) return `Filled the ${done.filled.filter(f => ["card number", "security code"].includes(f)).join(" and ")} on ${host(done)}.`;
+    const split = seen.find(r => Array.isArray(r.skipped) && r.skipped.includes("split"));
+    if (split) return `Card number not filled on ${host(split)}: it is split across several fields.`;
+    const refused = seen.find(r => r.refused);
+    if (refused) return REFUSED[refused.refused] || REFUSED.unavailable;
+    return `The card fields on ${host(seen[0])} already hold other values, so they were left alone.`;
+}
+async function webTabs() {
+    return (await chrome.tabs.query({})).filter(tab => /^https?:/.test(tab.url || ""));
+}
+// The web tab used last (the panel is itself a tab, and extension pages are never targets).
+async function lastWebTab() {
+    const tabs = await webTabs();
+    return tabs.sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0) || (b.active ? 1 : 0) - (a.active ? 1 : 0))[0] || null;
+}
+async function broadcast(message) {
+    for (const tab of await webTabs().catch(() => [])) chrome.tabs.sendMessage(tab.id, message).catch(() => {});
+}
+// Content scripts only: this extension's own fill-card.js, in a frame of a web page in a tab of this browser.
+// Registered after the panel's listener (end of file).
+function contentScriptMessage(message, sender, respond) {
+    if (!["awgCardValues", "awgFillReport", "awgActivation"].includes(message?.type)) return;
+    if (sender.id !== chrome.runtime.id || !sender.tab || !/^https?:/.test(sender.url || "")) return;
+    if (message.type === "awgActivation") {
+        // Only the top-level page speaks for the tab; a new document starts inactive until a trusted interaction.
+        if (sender.frameId === 0 && typeof message.active === "boolean") {
+            const was = tabActivation.get(sender.tab.id);
+            tabActivation.set(sender.tab.id, message.active);
+            // Tell the tab's card frames, which were refused before the first interaction.
+            if (message.active && !was && cardAutofill) chrome.tabs?.sendMessage(sender.tab.id, {type: "awgActivated"})?.catch?.(() => {});
+        }
+        return;
+    }
+    if (message.type === "awgFillReport") {
+        if (message.result?.filled?.length || message.result?.skipped?.length) fillResult = {line: fillLine([message.result]), at: Date.now()};
+        return;
+    }
+    cardValues(message.reason, sender).then(respond, () => respond({ok: false, reason: "unavailable"}));
+    return true;
+}
+
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
     const page = controlsPage(sender.url);
     if (sender.id !== chrome.runtime.id || !page) return;
     const allowDev = allowDevForPage(page);
-    if (!["getState", "setMode", "refreshSessions", "selectSession", "getPac", "createSession", "creationStatus", "setEnvironment", "getAdapters", "createCard", "cardStatus", "configureEgress", "connectAccount", "listAccountFiles", "browseAccountFile", "accountFileSelectionStatus", "getCollectToken", "getSavedCards", "saveCard", "getEgressProfiles", "saveEgressProfile", "saveBrowserEgressProfile", "recordingStatus", "recordingTabs", "startRecording", "stopRecording", "setFollowPaused", "adaptRecording", "deployAdapter", "adapterDeployStatus", "readGateway", "getSessionCa", "getSessionDetails"].includes(message?.type)) return;
+    if (!["getState", "setMode", "refreshSessions", "selectSession", "getPac", "createSession", "creationStatus", "setEnvironment", "getAdapters", "createCard", "cardStatus", "configureEgress", "connectAccount", "listAccountFiles", "browseAccountFile", "accountFileSelectionStatus", "getCollectToken", "getSavedCards", "saveCard", "getEgressProfiles", "saveEgressProfile", "saveBrowserEgressProfile", "recordingStatus", "recordingTabs", "startRecording", "stopRecording", "setFollowPaused", "fillCard", "setCardAutofill", "adaptRecording", "deployAdapter", "adapterDeployStatus", "readGateway", "getSessionCa", "getSessionDetails"].includes(message?.type)) return;
     const operation = pending.then(async () => {
         // Gate environment management per controls URL, never by a saved opt-in.
         // Existing routing remains visible and controllable independently.
@@ -470,6 +574,28 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         }
         if (message.type === "stopRecording") {
             recording = await companion("/recording/stop", {});
+            return getState();
+        }
+        if (message.type === "fillCard") {
+            // An explicit fill: answered for the next few seconds even with automatic fill off.
+            // Only the last-used web tab is filled, and the result names its host.
+            const tab = await lastWebTab();
+            if (!tab) { fillResult = {line: "No web page is open in this browser.", at: Date.now()}; return getState(); }
+            fillNowUntil = Date.now() + 8000;
+            fillNowTab = tab.id;
+            fillCache = null;
+            const result = await chrome.tabs.sendMessage(tab.id, {type: "awgFillNow"}).catch(() => null);
+            let host = "";
+            try { host = new URL(tab.url).hostname; } catch (_) {}
+            fillResult = {line: fillLine([result], host), at: Date.now()};
+            return getState();
+        }
+        if (message.type === "setCardAutofill") {
+            if (typeof message.enabled !== "boolean") throw new Error("Invalid setting.");
+            cardAutofill = message.enabled;
+            await chrome.storage.local.set({cardAutofill});
+            fillResult = cardAutofill ? null : {line: REFUSED.off, at: Date.now()};
+            if (cardAutofill) await broadcast({type: "awgRefill"});
             return getState();
         }
         if (message.type === "setFollowPaused") {
@@ -576,3 +702,4 @@ async function openControls() {
     } else await chrome.tabs.create({url});
 }
 chrome.action.onClicked.addListener(() => openControls());
+chrome.runtime.onMessage.addListener(contentScriptMessage);

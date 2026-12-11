@@ -66,7 +66,8 @@ globalThis.adaptText = (() => {
                 : result.adapter?.name ? `Adapted ${hosts || "this checkout"}: adapter ${result.adapter.name} is deployed to Sandbox${result.bindingsEnabled ? " with its bindings enabled" : ""}.`
                 : `Adapted ${hosts || "this checkout"}: a fresh session allows ${hosts || "the payment host"}.`];
             const sid = result.session?.id;
-            if (sid && selection?.status === "selected") lines.push(`Session ${sid} is now selected. Reload the checkout and enter this session’s stand-in card again; stand-ins belong to one session.`);
+            if (sid && selection?.status === "relaunch") lines.push(`This cloud browser is restarting on the new session ${sid}. Open the new live-view link printed in the terminal, go back to the checkout and enter the new session’s stand-in card.`);
+            else if (sid && selection?.status === "selected") lines.push(`Session ${sid} is now selected. Reload the checkout and enter this session’s stand-in card again; stand-ins belong to one session.`);
             else if (sid && ["failed", "handled"].includes(selection?.status)) lines.push(`Select session ${sid} in Browser Settings, then reload the checkout and enter that session’s stand-in card.`);
             else if (sid) lines.push(`Selecting session ${sid}…`);
             lines.push(UNPROVEN);
@@ -88,6 +89,9 @@ globalThis.adaptText = (() => {
             items: [], notes: (result.unresolved || []).map(u => "To do: " + (typeof u === "string" ? u : u?.what || "")).filter(u => u !== "To do: ")};
         if (status === "deploy-stopped") return {lines: ["A deployment attempt stopped and was not retried.", ...(result.message ? [result.message] : []),
                 "Check Agent Web Gateway Config before deploying again."], items: [], notes: []};
+        // A card was sent that is not this session's stand-in: show the helper's explanation (it names the hosts).
+        if (status === "no-card-traffic" && Array.isArray(result.cardLikeHosts) && result.cardLikeHosts.length && result.message)
+            return {lines: [result.message], items: [], notes: []};
         if (status === "no-card-traffic") return {lines: [STANDIN], items: [], notes: []};
         // Not final: the number and security code can travel separately. No action is offered.
         if (status === "waiting") return {lines: [result.message || "Card traffic seen; waiting for the rest of the card before adapting."], items: [], notes: []};
@@ -111,7 +115,9 @@ globalThis.adaptText = (() => {
         const hosts = list(session.allowed_hosts || session.allowedHosts || summary?.session?.allowedHosts);
         const name = adapter.name || session.adapter || summary?.plan?.adapter;
         const lines = [name ? `Deployed adapter ${name}${adapter.id ? " (" + adapter.id + ")" : ""} to Sandbox.` : "Deployed to Sandbox."];
-        lines.push(`Next: create a fresh session${name ? " with adapter " + name : ""}${hosts ? " and allowed hosts " + hosts : ""}. A running session’s adapter and hosts are fixed. In Browser Settings, choose Create session and select them there.`);
+        lines.push(`Next: create a fresh session${name ? " with adapter " + name : ""}${hosts ? " and allowed hosts " + hosts : ""}. A running session’s adapter and hosts are fixed. `
+            + (summary?.relaunch ? "This cloud browser cannot switch sessions: start the cloud browser again from the terminal with the new session."
+                                 : "In Browser Settings, choose Create session and select them there."));
         if (result.bindingsEnabled === false) lines.push("The bindings are disabled. Enable them in Agent Web Gateway Config when you are ready.");
         lines.push(UNPROVEN);
         return {lines, items: [], notes: (result.unresolved || []).map(u => "To do: " + (typeof u === "string" ? u : u?.what || ""))};
@@ -160,12 +166,19 @@ globalThis.adaptText = (() => {
         const mode = capture.followMode;
         get('adapt-banner').hidden = !mode;
         if (!mode) return;
+        // "Watching" only while a follow recording is attached to at least one web page; otherwise say why not.
+        const watching = capture.follow && capture.state === 'recording';
         get('adapt-banner-text').textContent = mode.paused
             ? 'Automatic adaptation is paused: this browser is not being watched for checkouts.'
-            : 'Automatic adaptation is on: watching this browser for checkouts. Anything it deploys goes to the Sandbox tenant; nothing is submitted.';
-        const shown = shownAdapt(capture);
-        const latest = shown && !['no-card-traffic', 'checking'].includes(shown.status)
-            ? globalThis.adaptText.automatic(shown, capture.adaptSelection).lines[0] : '';
+            : !watching
+                ? 'Automatic adaptation is on, but not watching yet' + (mode.reason ? ': ' + mode.reason : '.')
+                : capture.pages === 0
+                    ? 'Automatic adaptation is on, but no web page is open in this browser yet.'
+                    : 'Automatic adaptation is on: watching this browser for checkouts. Anything it deploys goes to the Sandbox tenant; nothing is submitted.';
+        // Latest: the current recording's check (no card traffic, waiting, failed …), else the last final result.
+        const current = capture.adapt && capture.adapt.status !== 'checking' ? capture.adapt : null;
+        const shown = current || capture.lastAdapt;
+        const latest = shown ? globalThis.adaptText.automatic(shown, capture.adaptSelection).lines[0] : '';
         get('adapt-banner-result').hidden = !latest;
         get('adapt-banner-result').textContent = latest ? 'Latest: ' + latest : '';
         get('adapt-banner-pause').hidden = !!mode.paused;

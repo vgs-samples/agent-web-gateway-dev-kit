@@ -274,6 +274,42 @@ class ProfileTests(unittest.TestCase):
         self.assertTrue(r['encryption']['suspected'])
         self.assertEqual(r['encryption']['ciphertextFields'][0]['host'], 'other-psp.invalid')
 
+    def test_a_card_that_is_not_the_stand_in_is_reported_without_its_value(self):
+        other = '5555555555554444'  # Public test card, not a stand-in of this session.
+        p = self.profile([entry(PSP + '/v1/tokens', body=json.dumps({'card': {'cardNumber': other}})),
+                          entry('https://shop.example/order/' + '5555-5555-5555-4444' + '/x', 'GET', frame=SHOP + '/checkout')],
+                         [main_frame(), card_frame()])
+        self.assertEqual(p['style'], 'no-card-traffic', 'diagnosis only: the style is unchanged')
+        rows = p['cardLikeWithoutStandin']
+        self.assertEqual(rows[0], {'entry': 1, 'host': 'payments.unknown-psp.invalid', 'method': 'POST',
+                                   'path': '/v1/tokens', 'frameCardRelation': 'self'})
+        self.assertEqual(rows[1]['path'], '/order/*/x', 'a card-shaped path segment is masked')
+        text = json.dumps(p)
+        self.assertNotIn(other, text)
+        self.assertNotIn('5555-5555', text)
+
+    def test_card_like_scan_ignores_stand_ins_timestamps_order_and_phone_numbers_tokens_and_trackers(self):
+        p = self.profile([
+            entry(PSP + '/pay', body=json.dumps({'pan': PAN})),                                  # the stand-in itself
+            entry(SHOP + '/events', body=json.dumps({'ts': 1733800000000, 'order': '4111111111111112',
+                                                       'phone': '+1 415 555 0100', 'ref': '7992739871300'})),
+            entry(SHOP + '/session', body=json.dumps({'key': 'pk_test_5555555555554444abcdef'})),
+            entry('https://www.google-analytics.com/collect', body=json.dumps({'cardNumber': '5555555555554444'}))])
+        self.assertEqual(p['cardLikeWithoutStandin'], [])
+        self.assertEqual(p['style'], 'default-swap')
+
+    def test_card_like_keeps_five_card_named_first(self):
+        numbers = ['5555555555554444', '378282246310005', '6011111111111117', '4012888888881881', '5105105105105100',
+                   '2223003122003222', '3566002020360505']
+        entries = [entry(SHOP + f'/r{i}', body=json.dumps({'note': n}), frame=SHOP + '/checkout') for i, n in enumerate(numbers[:5])]
+        entries += [entry(PSP + '/v1/tokens', body=json.dumps({'cardNumber': numbers[5]})),
+                    entry(PSP + '/v1/cards', body=f'card_number={numbers[6]}', mime='application/x-www-form-urlencoded')]
+        p = self.profile(entries, [main_frame(), card_frame()])
+        rows = p['cardLikeWithoutStandin']
+        self.assertEqual(len(rows), 5)
+        self.assertEqual([r['path'] for r in rows[:2]], ['/v1/tokens', '/v1/cards'], 'card-named fields from card frames first')
+        for n in numbers: self.assertNotIn(n, json.dumps(p))
+
     def test_known_provider(self):
         p = self.profile([entry('https://api.stripe.com/v1/tokens', body=f'card[number]={PAN}',
                                 mime='application/x-www-form-urlencoded', frame='https://js.stripe.com/v3/elements-inner-card.html')])

@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
-from adapter_deploy import Ledger, deploy, review_reasons
+from adapter_deploy import AUTOMATIC_RESULT, Ledger, card_like_hosts, deploy, review_reasons
 from awg_dev_api import ApiError
 from mcp_gateway import GatewayBridge
 
@@ -616,7 +616,10 @@ class AutomaticTests(unittest.TestCase):
         self.assertEqual(self.seen_standins[0], {'card_number': ['standin-number'], 'card_cvc': ['standin-cvc']})
         self.assertEqual((result['merchantRequestsSent'], result['paymentRetried']), (0, False))
         self.assertEqual(set(result), {'captureId', 'status', 'style', 'confidence', 'message', 'adapter', 'bindingsEnabled',
-                                       'session', 'unresolved', 'merchantRequestsSent', 'paymentRetried', 'sessionCounts'})
+                                       'session', 'unresolved', 'merchantRequestsSent', 'paymentRetried', 'sessionCounts',
+                                       'cardLikeHosts'})
+        self.assertEqual(set(result), set(AUTOMATIC_RESULT))
+        self.assertEqual(result['cardLikeHosts'], [])
         for secret in ('standin-number', 'standin-cvc', 'return request'):
             self.assertNotIn(secret, json.dumps(result))
 
@@ -650,6 +653,49 @@ class AutomaticTests(unittest.TestCase):
         result = self.workflow.automatic(self.cid)
         self.assertEqual(result['status'], 'no-card-traffic')
         self.assertEqual((self.drafts, self.tenant.calls, self.sessions), ([], [], []))
+        # A profile without cardLikeWithoutStandin (an older checkout_profile) keeps the plain message.
+        self.assertEqual(result['cardLikeHosts'], [])
+        self.assertIn('No request carried the session\'s stand-ins yet', result['message'])
+
+    def test_no_card_traffic_names_the_hosts_that_received_another_card_number(self):
+        self.style = 'no-card-traffic'
+        entry = {'method': 'POST', 'path': '/v1/pay', 'frameCardRelation': 'self', 'entry': 3}
+        self.profile_extra = {'cardLikeWithoutStandin': [
+            {**entry, 'host': 'pay.example'}, {**entry, 'host': 'api.psp.example'}, {**entry, 'host': 'pay.example'}]}
+        result = self.workflow.automatic(self.cid)
+        self.assertEqual(result['status'], 'no-card-traffic')  # Retryable: the next recording decides again.
+        self.assertEqual(result['cardLikeHosts'], ['api.psp.example', 'pay.example'])
+        message = result['message']
+        self.assertIn('A card-like number was sent to api.psp.example, pay.example', message)
+        self.assertIn('not this session\'s stand-in', message)
+        self.assertIn('for session RSfixture', message)
+        self.assertIn('not a real card number', message)
+        self.assertTrue(message.endswith('Nothing was deployed.'))
+        # Nothing else changes: no draft, no gateway call, no session, nothing saved for the recording.
+        self.assertEqual((self.drafts, self.tenant.calls, self.sessions), ([], [], []))
+        self.assertFalse((self.captures / 'adapters' / self.cid).exists())
+        # Only hosts: no path, method or other entry detail reaches the result.
+        self.assertNotIn('/v1/pay', json.dumps(result))
+        # A live snapshot says the same.
+        self.assertEqual(self.workflow.automatic(self.cid, log=self.live_log())['cardLikeHosts'],
+                         ['api.psp.example', 'pay.example'])
+
+    def test_card_like_hosts_are_capped_sorted_and_tolerate_bad_entries(self):
+        self.style = 'no-card-traffic'
+        hosts = [f'h{n}.example' for n in (7, 3, 9, 1, 5, 2, 8)]
+        self.profile_extra = {'cardLikeWithoutStandin': [{'host': host} for host in hosts] + [
+            'not a dict', {'host': None}, {'host': 'bad host/with path'}, {}]}
+        result = self.workflow.automatic(self.cid)
+        self.assertEqual(result['cardLikeHosts'], ['h1.example', 'h2.example', 'h3.example', 'h5.example', 'h7.example'])
+        for host in result['cardLikeHosts']:
+            self.assertIn(host, result['message'])
+        self.assertNotIn('h8.example', result['message'])
+        self.assertEqual(card_like_hosts({'cardLikeWithoutStandin': 'not a list'}), [])
+        self.assertEqual(card_like_hosts({}), [])
+        self.assertEqual(card_like_hosts(None), [])
+        # Card traffic: the key does not change the path (the profile's style decides), and the result is empty.
+        self.style = 'reveal'
+        self.assertEqual(self.workflow.automatic(self.cid)['cardLikeHosts'], [])
 
     def test_default_swap_adds_hosts_and_a_session_without_an_adapter(self):
         self.style = 'default-swap'

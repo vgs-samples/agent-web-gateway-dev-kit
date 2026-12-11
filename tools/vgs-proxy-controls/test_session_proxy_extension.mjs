@@ -22,7 +22,7 @@ function event() {
         fire: (...args) => listeners.forEach(listener => listener(...args))};
 }
 
-async function fixture(previous, noEgress = false, saved = {}, environmentSupport = false, managedRoute = false, autoAdapt = false, autoFollow = false) {
+async function fixture(previous, noEgress = false, saved = {}, environmentSupport = false, managedRoute = false, autoAdapt = false, autoFollow = false, adaptRelaunch = false, cardAutofill = undefined) {
     const storage = structuredClone(saved);
     const cleared = [];
     let fetched = [];
@@ -82,7 +82,9 @@ async function fixture(previous, noEgress = false, saved = {}, environmentSuppor
     };
     // In a hosted browser the helper is out of reach: a direct request fails, and the kit's relay
     // (awgHelperRelay, added over DevTools) carries each helper request and answers with awgHelperAnswer.
-    const context = vm.createContext(managedRoute ? {chrome, URL, Date, AbortSignal, Response, setTimeout,
+    // Timers do not keep the test process alive (the worker reschedules its automatic tick forever).
+    const timer = (fn, ms) => { const handle = setTimeout(fn, ms); handle.unref?.(); return handle; };
+    const context = vm.createContext(managedRoute ? {chrome, URL, Date, AbortSignal, Response, setTimeout: timer, clearTimeout,
         fetch: async () => { throw new Error('the helper is not reachable from a hosted browser'); },
         awgHelperRelay: payload => {
             const call = JSON.parse(payload);
@@ -91,7 +93,8 @@ async function fixture(previous, noEgress = false, saved = {}, environmentSuppor
                 () => context.awgHelperAnswer(call.id, 502, '{}'));
         }} : {chrome, URL, Date, AbortSignal, crypto, fetch: helper});
     let selectedSource = environmentSupport ? source.replace("token: 'catalog-secret'", "token: 'catalog-secret', environments: true, environment: 'dev'") : source;
-    if (autoAdapt) selectedSource = selectedSource.replace("token: 'catalog-secret'", "token: 'catalog-secret', autoAdapt: true" + (autoFollow ? ', autoFollow: true' : ''));
+    if (autoAdapt) selectedSource = selectedSource.replace("token: 'catalog-secret'", "token: 'catalog-secret', autoAdapt: true" + (autoFollow ? ', autoFollow: true' : '') + (adaptRelaunch ? ', adaptRelaunch: true' : ''));
+    if (cardAutofill !== undefined) selectedSource = selectedSource.replace("token: 'catalog-secret'", "token: 'catalog-secret', cardAutofill: " + cardAutofill);
     if (managedRoute) {
         // A hosted browser that refuses the proxy permission: the API is absent, as it is without that permission.
         delete chrome.proxy;
@@ -982,7 +985,7 @@ test('with follow mode on, a one-line status with Pause and the latest result sh
     view.render({state: 'recording', follow: true, captureId: CID, autoAdapt: true, followMode: {paused: false}, adapt: {status: 'no-card-traffic'}});
     assert.equal(view.el('adapt-banner').hidden, false);
     assert.match(view.el('adapt-banner-text').textContent, /^Automatic adaptation is on: watching this browser for checkouts\. Anything it deploys goes to the Sandbox tenant; nothing is submitted\.$/);
-    assert.equal(view.el('adapt-banner-result').hidden, true, 'no result yet');
+    assert.match(view.el('adapt-banner-result').textContent, /^Latest: Type the session’s stand-in card into the card form while recording/, 'no card traffic is shown too');
     assert.equal(view.el('adapt-banner-pause').hidden, false);
     view.render({state: 'recording', follow: true, captureId: CID, autoAdapt: true, followMode: {paused: false},
         lastAdapt: {status: 'adapted', captureId: 'CAP' + 'b'.repeat(32), adapter: {name: 'shop-reveal'}, bindingsEnabled: true,
@@ -1007,4 +1010,339 @@ test('existing adapters, VGS session counts and an already-adapted checkout read
     assert.match(automatic({status: 'unchanged', sessionCounts: {reveals: 0, refusals: 0}}).lines.join(' '), /New bindings can take up to two minutes/);
     assert.doesNotMatch(automatic({status: 'unchanged', sessionCounts: null}).lines.join(' '), /two minutes|revealed/);
     assert.match(automatic({status: 'unchanged', message: 'This checkout already has an adapter.'}).lines[0], /^Ready: This checkout already has an adapter\.$/);
+});
+
+// ---- Cloud browsers (Kernel, Browserbase): relaunch mode and the relay ----
+test('in relaunch mode the worker never selects the fresh session and says the cloud browser is restarting', async () => {
+    const f = await fixture(undefined, false, {}, false, false, true, true, true);
+    const adapted = {status: 'adapted', captureId: CID, adapter: {id: 'ADx', name: 'shop-reveal'}, bindingsEnabled: true,
+        session: {id: 'RSSECOND', allowedHosts: ['pay.invalid']}};
+    follow(f, {state: 'recording', follow: true, captureId: 'CAP' + 'e'.repeat(32), autoAdapt: true, adaptRelaunch: true,
+        followMode: {paused: false}, lastAdapt: adapted});
+    await f.context.awgAutoTick();
+    await f.context.awgAutoTick();
+    const state = await f.message({type: 'getState'});
+    assert.equal(state.session.sessionId, 'RSFIRST');
+    assert.ok(!f.fetched.some(r => r.url.endsWith('/sessions/RSSECOND/config')), 'no selection, no race with the restart');
+    assert.equal(state.recording.adaptSelection.status, 'relaunch');
+    const text = recordingView().context.adaptText.automatic(adapted, state.recording.adaptSelection).lines.join(' ');
+    assert.match(text, /this cloud browser is restarting on the new session RSSECOND\. Open the new live-view link printed in the terminal, go back to the checkout and enter the new session’s stand-in card\./i);
+    assert.doesNotMatch(text, /payment (was|is) (accepted|successful)|order (was|is) placed|went through/i);
+    // A restarted worker with the same storage still does not select it.
+    const g = await fixture(undefined, false, structuredClone(f.storage), false, false, true, true, true);
+    follow(g, {state: 'recording', follow: true, captureId: 'CAP' + 'e'.repeat(32), autoAdapt: true, followMode: {paused: false}, lastAdapt: adapted});
+    await g.context.awgAutoTick();
+    assert.equal((await g.message({type: 'getState'})).recording.adaptSelection.status, 'relaunch');
+    assert.ok(!g.fetched.some(r => r.url.endsWith('/config')));
+});
+
+test('in a managed (Browserbase) build the follow tick and pause go through the relay, never directly', async () => {
+    const f = await fixture(undefined, false, {}, false, true, true, true, true);
+    follow(f, {state: 'recording', follow: true, captureId: CID, autoAdapt: true, followMode: {paused: false}});
+    f.respond('/recording/follow/pause', {state: 'idle', autoAdapt: true, followMode: {paused: true}});
+    await f.context.awgAutoTick();
+    assert.ok(f.relayed.some(call => call.url.endsWith('/recording/follow') && JSON.parse(call.body).sessionId === 'RSFIRST'));
+    const paused = await f.message({type: 'setFollowPaused', paused: true});
+    assert.equal(paused.recording.followMode.paused, true);
+    assert.ok(f.relayed.some(call => call.url.endsWith('/recording/follow/pause')));
+    assert.equal(f.relayed.every(call => call.url.startsWith('http://127.0.0.1:1234/')), true, 'only the helper address');
+});
+
+test('a manual deploy in relaunch mode tells the developer to start the cloud browser again, not to switch here', () => {
+    const {deployed} = recordingView().context.adaptText;
+    const text = deployed({status: 'deployed', result: {adapter: {id: 'ADx', name: 'shop'}}},
+        {relaunch: true, session: {allowedHosts: ['pay.invalid']}}).lines.join(' ');
+    assert.match(text, /cannot switch sessions: start the cloud browser again from the terminal with the new session/);
+    assert.doesNotMatch(text, /In Browser Settings, choose Create session/);
+});
+
+// ---- Diagnosing a run that did nothing visible ----
+test('the banner says when it is not actually watching, and Latest shows pending and failed checks too', () => {
+    const view = recordingView();
+    view.render({state: 'idle', autoAdapt: true, followMode: {paused: false, reason: 'The testing browser is not reachable yet. Watching starts when it is.'}});
+    assert.equal(view.el('adapt-banner-text').textContent,
+        'Automatic adaptation is on, but not watching yet: The testing browser is not reachable yet. Watching starts when it is.');
+    view.render({state: 'idle', autoAdapt: true, followMode: {paused: false}});
+    assert.equal(view.el('adapt-banner-text').textContent, 'Automatic adaptation is on, but not watching yet.');
+    view.render({state: 'recording', follow: true, captureId: CID, autoAdapt: true, followMode: {paused: false}, pages: 0});
+    assert.match(view.el('adapt-banner-text').textContent, /no web page is open in this browser yet/);
+    view.render({state: 'recording', follow: true, captureId: CID, autoAdapt: true, followMode: {paused: false}, pages: 2,
+        adapt: {status: 'waiting', message: 'Card number seen; waiting for the security code before adapting.'},
+        lastAdapt: {status: 'adapted', captureId: 'CAP' + 'b'.repeat(32), adapter: {name: 'x'}, session: {id: 'RSNEW'}}});
+    assert.match(view.el('adapt-banner-text').textContent, /^Automatic adaptation is on: watching/);
+    assert.equal(view.el('adapt-banner-result').textContent, 'Latest: Card number seen; waiting for the security code before adapting.');
+    view.render({state: 'recording', follow: true, captureId: CID, autoAdapt: true, followMode: {paused: false},
+        adapt: {status: 'failed', message: 'Connect an account in the panel for this environment first.'}});
+    assert.equal(view.el('adapt-banner-result').textContent, 'Latest: Connect an account in the panel for this environment first.');
+    view.render({state: 'recording', follow: true, captureId: CID, autoAdapt: true, followMode: {paused: false},
+        adapt: {status: 'checking'}, lastAdapt: {status: 'unchanged', captureId: 'CAP' + 'b'.repeat(32)}});
+    assert.match(view.el('adapt-banner-result').textContent, /^Latest: Ready:/, 'checking never replaces the last result');
+});
+
+test('a card that is not the session stand-in is explained with the helper message', () => {
+    const {automatic} = recordingView().context.adaptText;
+    const message = 'A card number that is not this session’s stand-in was sent to pay.invalid. Enter the stand-in card shown in Browser Settings.';
+    assert.deepEqual(plain(automatic({status: 'no-card-traffic', cardLikeHosts: ['pay.invalid'], message}).lines), [message]);
+    assert.match(automatic({status: 'no-card-traffic', cardLikeHosts: [], message: 'x'}).lines[0], /stand-in card into the card form/);
+    assert.match(automatic({status: 'no-card-traffic'}).lines[0], /stand-in card into the card form/);
+});
+
+// ---- Stand-in card fill (fill-card.js and the worker) ----
+const fillSource = readFileSync(new URL('./session-proxy-extension/fill-card.js', import.meta.url), 'utf8');
+function cardInput(attrs, extra = {}) {
+    return {tagName: 'INPUT', nodeType: 1, parentElement: null, value: '', disabled: false, readOnly: false, events: [], clicks: 0,
+        style: {display: 'block', visibility: 'visible', opacity: '1'}, box: {width: 200, height: 30},
+        getAttribute: name => attrs[name] ?? null, attributes: Object.entries(attrs).map(([name, value]) => ({name, value})),
+        getBoundingClientRect() { return this.box; }, dispatchEvent(event) { this.events.push(event.type); },
+        click() { this.clicks++; }, focus() { this.focused = true; },
+        form: {submit() { throw new Error('submitted'); }, requestSubmit() { throw new Error('submitted'); }}, ...extra};
+}
+function cardFrame(inputs, answer = () => ({ok: true, number: '4111111111111111', cvc: '123'}), {top = false, visibility = 'visible', activated = false} = {}) {
+    const sent = [], listeners = [], timers = [], documentListeners = {}, windowListeners = {}, observers = [];
+    const chrome = {runtime: {id: 'fixture', sendMessage: async message => { sent.push(message); return message.type === 'awgCardValues' ? answer(message) : undefined; },
+        onMessage: {addListener: listener => listeners.push(listener)}}};
+    const document = {documentElement: {}, visibilityState: visibility, querySelectorAll: () => inputs,
+        addEventListener: (type, fn) => { documentListeners[type] = fn; }};
+    class IntersectionObserver {
+        constructor(callback, options) { this.callback = callback; this.options = options; this.targets = []; observers.push(this); }
+        observe(target) { this.targets.push(target); }
+    }
+    const context = vm.createContext({document, chrome, location: {hostname: 'pay.invalid'}, getComputedStyle: node => node.style,
+        setTimeout: fn => { timers.push(fn); return timers.length; }, MutationObserver: class { observe() {} }, IntersectionObserver,
+        Event: class { constructor(type) { this.type = type; } }, navigator: {userActivation: {hasBeenActive: activated}},
+        addEventListener: (type, fn) => { windowListeners[type] = fn; }, removeEventListener: () => {}});
+    if (top) vm.runInContext('globalThis.top = globalThis', context);
+    vm.runInContext(fillSource, context);
+    const flush = async () => { while (timers.length) { timers.shift()(); await new Promise(resolve => setImmediate(resolve)); } };
+    // The IntersectionObserver reports a field visible (or not).
+    const see = (el, entry = {isIntersecting: true, isVisible: true}) => observers[0]?.callback([{target: el, ...entry}]);
+    return {api: context.awgFillCard, sent, listeners, flush, see, documentListeners, windowListeners, observers};
+}
+const asked = frame => frame.sent.filter(m => m.type === 'awgCardValues').length;
+
+test('card fields are found with the frame inventory signals, and only card fields', () => {
+    const {api} = cardFrame([]);
+    assert.equal(api.classify(cardInput({autocomplete: 'billing cc-number'})), 'card_number');
+    assert.equal(api.classify(cardInput({autocomplete: 'cc-csc'})), 'card_cvc');
+    assert.equal(api.classify(cardInput({name: 'cardnumber'})), 'card_number');
+    assert.equal(api.classify(cardInput({'data-fieldtype': 'encryptedSecurityCode'})), 'card_cvc');
+    assert.equal(api.classify(cardInput({'aria-label': 'Expiration date'})), 'card_expiry');
+    assert.equal(api.classify(cardInput({name: 'email', autocomplete: 'email'})), null);
+    assert.equal(api.classify(cardInput({name: 'cardnumber', type: 'hidden'})), null);
+    assert.equal(api.classify(cardInput({autocomplete: 'cc-csc', type: 'password'})), null, 'a password-type code is not filled');
+});
+
+test('automatic fill waits until a person can see the field, and never fills invisible, tiny, transparent or background fields', async () => {
+    const cases = {
+        'display none': cardInput({autocomplete: 'cc-number'}, {style: {display: 'none', visibility: 'visible', opacity: '1'}}),
+        'visibility hidden': cardInput({autocomplete: 'cc-number'}, {style: {display: 'block', visibility: 'hidden', opacity: '1'}}),
+        'zero size': cardInput({autocomplete: 'cc-number'}, {box: {width: 0, height: 0}}),
+        'tiny': cardInput({autocomplete: 'cc-number'}, {box: {width: 5, height: 5}}),
+        'transparent parent': cardInput({autocomplete: 'cc-number'}, {parentElement: {nodeType: 1, style: {display: 'block', visibility: 'visible', opacity: '0'}}})};
+    for (const [label, field] of Object.entries(cases)) {
+        const frame = cardFrame([field]);
+        frame.see(field);
+        await frame.flush();
+        assert.equal(field.value, '', label);
+        assert.equal(asked(frame), 0, label + ': the worker is not even asked');
+    }
+    const offscreen = cardInput({autocomplete: 'cc-number'});
+    const off = cardFrame([offscreen]);
+    off.see(offscreen, {isIntersecting: false});
+    await off.flush();
+    assert.equal(offscreen.value, '', 'off screen');
+    const occluded = cardInput({autocomplete: 'cc-number'});
+    const covered = cardFrame([occluded]);
+    covered.see(occluded, {isIntersecting: true, isVisible: false});
+    await covered.flush();
+    assert.equal(occluded.value, '', 'reported not visible (covered)');
+    const background = cardInput({autocomplete: 'cc-number'});
+    const tab = cardFrame([background], undefined, {visibility: 'hidden'});
+    tab.see(background);
+    await tab.flush();
+    assert.equal(background.value, '', 'a background tab');
+    // A normal field: nothing on load; filled once it is reported on screen.
+    const number = cardInput({autocomplete: 'cc-number'});
+    const frame = cardFrame([number]);
+    await frame.flush();
+    assert.equal(number.value, '', 'not filled on load');
+    assert.equal(frame.observers[0].options.trackVisibility, true);
+    frame.see(number);
+    await frame.flush();
+    assert.equal(number.value, '4111111111111111');
+});
+
+test('fills only empty fields, never re-sets a value, replaces its own stand-in on a session switch, and never clicks or submits', async () => {
+    const number = cardInput({autocomplete: 'cc-number'}), cvc = cardInput({autocomplete: 'cc-csc'});
+    const other = cardInput({name: 'email'}), expiry = cardInput({autocomplete: 'cc-exp'});
+    let values = {ok: true, number: '4111111111111111', cvc: '123'};
+    const frame = cardFrame([number, cvc, other, expiry], () => values);
+    frame.see(number); frame.see(cvc);
+    await frame.flush();
+    assert.equal(number.value, '4111111111111111');
+    assert.equal(cvc.value, '123');
+    assert.deepEqual(number.events, ['input', 'change', 'blur']);
+    assert.equal(other.value, '');
+    assert.equal(expiry.value, '', 'an expiry is never invented');
+    // Asked again (a re-render): the value is already there, so no events and no loop.
+    await frame.api.request('auto');
+    await frame.api.request('refill');
+    assert.equal(number.events.length, 3);
+    // The page reformatted the number; a session switch still replaces it (digits compared).
+    number.value = '4111 1111 1111 1111';
+    values = {ok: true, number: '5555555555554444', cvc: '999'};
+    frame.listeners[0]({type: 'awgRefill'}, {id: 'fixture'});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(number.value, '5555555555554444');
+    assert.equal(cvc.value, '999');
+    // A value someone typed is never touched.
+    number.value = '4000000000000002';
+    values = {ok: true, number: '6011111111111117', cvc: '888'};
+    await frame.api.request('refill');
+    assert.equal(number.value, '4000000000000002');
+    for (const field of [number, cvc, other, expiry]) { assert.equal(field.clicks, 0); assert.equal(field.focused, undefined); }
+});
+
+test('the first typed key or paste replaces the filled stand-in, and the field is then the person’s', async () => {
+    const number = cardInput({autocomplete: 'cc-number'});
+    let values = {ok: true, number: '4111111111111111'};
+    const frame = cardFrame([number], () => values);
+    frame.see(number);
+    await frame.flush();
+    frame.documentListeners.beforeinput({isTrusted: false, target: number, inputType: 'insertText'});
+    assert.equal(number.value, '4111111111111111', 'a synthetic event from the page does nothing');
+    frame.documentListeners.beforeinput({isTrusted: true, target: number, inputType: 'insertFromPaste'});
+    assert.equal(number.value, '', 'cleared so the paste replaces it');
+    values = {ok: true, number: '5555555555554444'};
+    await frame.api.request('refill');
+    await frame.api.request('auto');
+    assert.equal(number.value, '', 'never refilled once the person typed');
+});
+
+test('a split card number, a disabled field and the Fill now rules', async () => {
+    const parts = [1, 2, 3, 4].map(i => cardInput({autocomplete: 'cc-number', maxlength: '4', name: 'cardnumber' + i}));
+    assert.deepEqual(plain((await cardFrame(parts).api.request('now')).skipped), ['split']);
+    assert.ok(parts.every(p => p.value === ''));
+    assert.deepEqual(plain((await cardFrame([cardInput({autocomplete: 'cc-number', maxlength: '4'})]).api.request('now')).skipped), ['split']);
+    const disabled = cardInput({autocomplete: 'cc-number'}, {disabled: true});
+    assert.equal(await cardFrame([disabled]).api.request('now'), null);
+    // Fill now needs no on-screen report, but still the computed style and size.
+    const number = cardInput({autocomplete: 'cc-number'});
+    const now = cardFrame([number]);
+    const answer = await new Promise(resolve => assert.equal(now.listeners[0]({type: 'awgFillNow'}, {id: 'fixture'}, resolve), true));
+    assert.deepEqual(plain(answer.filled), ['card number']);
+    const empty = cardFrame([cardInput({name: 'email'})]);
+    assert.equal(empty.listeners[0]({type: 'awgFillNow'}, {id: 'fixture'}, () => {}), undefined, 'only a card frame answers');
+    assert.equal(empty.listeners[0]({type: 'awgFillNow'}, {id: 'someone-else'}, () => {}), undefined);
+    const refusedField = cardInput({autocomplete: 'cc-number'});
+    const refused = cardFrame([refusedField], () => ({ok: false, reason: 'off'}));
+    refused.see(refusedField);
+    await refused.flush();
+    assert.equal(refusedField.value, '');
+});
+
+test('the top page reports a person’s first interaction; a card frame does not', async () => {
+    const top = cardFrame([], undefined, {top: true});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(plain(top.sent.filter(m => m.type === 'awgActivation')), [{type: 'awgActivation', active: false}]);
+    top.windowListeners.pointerdown({isTrusted: false});
+    assert.equal(top.sent.filter(m => m.type === 'awgActivation').length, 1, 'a synthetic click counts for nothing');
+    top.windowListeners.pointerdown({isTrusted: true});
+    assert.deepEqual(plain(top.sent.at(-1)), {type: 'awgActivation', active: true});
+    const frame = cardFrame([]);
+    assert.equal(frame.sent.filter(m => m.type === 'awgActivation').length, 0);
+});
+
+function contentSender(url = 'https://pay.invalid/hosted/card.html', tab = 7, frameId = 3) { return {id: 'fixture', tab: {id: tab}, url, frameId}; }
+const toWorker = (f, message, sender) => new Promise(resolve => {
+    const answered = f.chrome.runtime.onMessage.listeners.at(-1)(message, sender, resolve);
+    if (answered !== true) resolve(undefined);
+});
+const askValues = (f, sender = contentSender(), reason = 'auto') => toWorker(f, {type: 'awgCardValues', reason}, sender);
+const activate = (f, tab = 7) => toWorker(f, {type: 'awgActivation', active: true}, contentSender('https://shop.invalid/checkout', tab, 0));
+const details = (tokens, state = 'active') => ({sessionId: 'RSFIRST', tokens, settings: {state}});
+const cardTokens = [{format: 'card_number', value: '4111111111111111'}, {format: 'card_cvc', value: '123'}];
+
+test('the worker answers only its own content scripts, only when on, routed, activated and for an active card session', async () => {
+    const off = await fixture();
+    assert.deepEqual(plain(await askValues(off)), {ok: false, reason: 'off'}, 'default from CATALOG: absent means off');
+    const f = await fixture(undefined, false, {}, false, false, false, false, false, true);
+    f.respond('/sessions/RSFIRST/details', details(cardTokens));
+    assert.deepEqual(plain(await askValues(f)), {ok: false, reason: 'inactive'}, 'no fill before a person used the page');
+    await toWorker(f, {type: 'awgActivation', active: true}, contentSender());  // A card frame cannot vouch for the tab.
+    assert.deepEqual(plain(await askValues(f)), {ok: false, reason: 'inactive'});
+    await activate(f);
+    assert.deepEqual(plain(await askValues(f)), {ok: true, number: '4111111111111111', cvc: '123'});
+    assert.deepEqual(plain(await askValues(f, contentSender(undefined, 8))), {ok: false, reason: 'inactive'}, 'per tab');
+    assert.equal(await askValues(f, {id: 'fixture', url: 'https://pay.invalid/'}), undefined, 'not a tab: no answer');
+    assert.equal(await askValues(f, {id: 'fixture', tab: {id: 1}, url: 'chrome-extension://other/page.html'}), undefined);
+    assert.equal(await askValues(f, {id: 'someone-else', tab: {id: 1}, url: 'https://pay.invalid/'}), undefined);
+    await f.message({type: 'setMode', mode: 'direct'});
+    assert.deepEqual(plain(await askValues(f)), {ok: false, reason: 'not-routed'});
+    const text = await fixture(undefined, false, {}, false, false, false, false, false, true);
+    text.respond('/sessions/RSFIRST/details', details([{format: 'text', value: 'synthetic'}]));
+    await activate(text);
+    assert.deepEqual(plain(await askValues(text)), {ok: false, reason: 'no-card'}, 'a text session has no card');
+    const revoked = await fixture(undefined, false, {}, false, false, false, false, false, true);
+    revoked.respond('/sessions/RSFIRST/details', details(cardTokens, 'revoked'));
+    await activate(revoked);
+    assert.deepEqual(plain(await askValues(revoked)), {ok: false, reason: 'no-card'});
+    const expired = await fixture(undefined, false, {selectedSession: {...initial, expiresAt: '2000-01-01T00:00:00Z'}}, false, false, false, false, false, true);
+    assert.deepEqual(plain(await askValues(expired)), {ok: false, reason: 'no-session'});
+});
+
+test('an unreachable helper is asked once per half minute, not by every frame', async () => {
+    const f = await fixture(undefined, false, {}, false, false, false, false, false, true);
+    await activate(f);
+    f.failFetch();
+    const reads = () => f.fetched.filter(r => r.url.endsWith('/details')).length;
+    assert.deepEqual(plain(await askValues(f)), {ok: false, reason: 'unavailable'});
+    const after = reads();
+    assert.deepEqual(plain(await askValues(f)), {ok: false, reason: 'unavailable'});
+    assert.deepEqual(plain(await askValues(f, contentSender('https://pay.invalid/other'))), {ok: false, reason: 'unavailable'});
+    assert.equal(reads(), after, 'the failure is cached');
+});
+
+test('the toggle defaults from CATALOG.cardAutofill and wins after a restart; Fill card targets only the last-used web tab', async () => {
+    const f = await fixture(undefined, false, {}, false, false, false, false, false, true);
+    assert.equal((await f.message({type: 'getState'})).cardAutofill, true);
+    const sentTo = [];
+    let reply = {found: true, filled: ['card number', 'security code'], skipped: [], host: 'pay.invalid'};
+    f.chrome.tabs = {query: async () => [{id: 1, url: 'https://older.invalid/', lastAccessed: 10},
+                                         {id: 2, url: 'https://shop.invalid/checkout', lastAccessed: 20},
+                                         {id: 3, url: 'chrome-extension://fixture/popup.html', lastAccessed: 30}],
+        sendMessage: async (id, message) => { sentTo.push([id, message.type]); return message.type === 'awgFillNow' ? reply : undefined; }};
+    const off = await f.message({type: 'setCardAutofill', enabled: false});
+    assert.equal(off.fillResult.line, 'Automatic fill is off.');
+    const g = await fixture(undefined, false, structuredClone(f.storage), false, false, false, false, false, true);
+    assert.equal((await g.message({type: 'getState'})).cardAutofill, false, 'the stored toggle wins over the default');
+    sentTo.length = 0;
+    const filled = await f.message({type: 'fillCard'});
+    assert.equal(filled.fillResult.line, 'Filled the card number and security code on pay.invalid.');
+    assert.deepEqual(sentTo, [[2, 'awgFillNow']], 'only the last-used web tab, never the panel or older tabs');
+    // The explicit fill answers that tab even with automatic fill off and no interaction; other tabs are refused.
+    f.respond('/sessions/RSFIRST/details', details(cardTokens));
+    assert.equal((await askValues(f, contentSender(undefined, 2), 'now')).ok, true);
+    assert.deepEqual(plain(await askValues(f, contentSender(undefined, 1), 'now')), {ok: false, reason: 'expired'});
+    reply = undefined;
+    assert.equal((await f.message({type: 'fillCard'})).fillResult.line, 'No card field found on shop.invalid.');
+});
+
+test('a card frame refused before the first interaction is filled once the person uses the page', async () => {
+    const number = cardInput({autocomplete: 'cc-number'});
+    let active = false;
+    const frame = cardFrame([number], () => active ? {ok: true, number: '4111111111111111'} : {ok: false, reason: 'inactive'});
+    frame.see(number);
+    await frame.flush();
+    assert.equal(number.value, '');
+    active = true;
+    frame.listeners[0]({type: 'awgActivated'}, {id: 'fixture'});
+    await frame.flush();
+    assert.equal(number.value, '4111111111111111');
+    const f = await fixture(undefined, false, {}, false, false, false, false, false, true);
+    const told = [];
+    f.chrome.tabs = {query: async () => [], sendMessage: async (id, message) => { told.push([id, message.type]); }};
+    await activate(f);
+    await activate(f);
+    assert.deepEqual(told, [[7, 'awgActivated']], 'told once, on the first interaction');
 });
